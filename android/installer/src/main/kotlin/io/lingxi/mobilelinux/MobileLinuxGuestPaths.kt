@@ -26,7 +26,7 @@ object MobileLinuxGuestPaths {
     const val ADMIN_HOME = "/root"
 
     fun home(profile: BrandRuntimeProfile): String = "/home/${profile.linuxUser}"
-    fun workspaceRoot(profile: BrandRuntimeProfile): String = "${home(profile)}/${profile.configDirName}"
+    fun workspaceRoot(profile: BrandRuntimeProfile): String = "${home(profile)}/${profile.configDirName}-workspaces"
     fun workspace(profile: BrandRuntimeProfile, id: String): String = "${workspaceRoot(profile)}/$id"
     fun writableRoots(profile: BrandRuntimeProfile): Set<String> =
         linkedSetOf(home(profile), ADMIN_HOME, "/tmp", "/var/tmp", workspaceRoot(profile))

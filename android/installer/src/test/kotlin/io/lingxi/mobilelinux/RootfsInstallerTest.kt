@@ -19,6 +19,15 @@ class LinuxRuntimeBridgeRootfsInstallerTest {
     private val testBrand = BrandRuntimeProfile("lingxi", "lingxi", ".lingxi")
 
     @Test
+    fun writableRootMatchesBrandedWorkspaceContainer() {
+        val profile = BrandRuntimeProfile("other", "sample", ".other")
+        assertEquals(
+            setOf("/home/sample", "/root", "/tmp", "/var/tmp", "/home/sample/.other-workspaces"),
+            MobileLinuxGuestPaths.writableRoots(profile),
+        )
+    }
+
+    @Test
     fun stage_rejectsArchiveTraversalBeforeCallingWriter() {
         val managedRoot = Files.createTempDirectory("rootfs-traversal").toFile()
         try {
