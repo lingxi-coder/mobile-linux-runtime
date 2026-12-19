@@ -120,6 +120,430 @@ async fn io_test_timeout<T>(future: impl std::future::Future<Output = T>) -> T {
         .expect("I/O lifecycle must complete within eight seconds")
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn rootfs_work_keeps_executor_progress_and_bounded_ownership_after_cancellation() {
+    let (_temp, runtime) = runtime();
+    let (release, wait) = std::sync::mpsc::channel();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let execution_runtime = runtime.clone();
+    let caller = tokio::spawn(async move {
+        execution_runtime
+            .rootfs_work("blocked verification", move |_| {
+                let _ = started.send(());
+                let _ = wait.recv_timeout(Duration::from_secs(5));
+                Ok(())
+            })
+            .await
+    });
+    io_test_timeout(ready).await.unwrap();
+    let (next_started, mut next_ready) = tokio::sync::oneshot::channel();
+    let next_runtime = runtime.clone();
+    let next = tokio::spawn(async move {
+        next_runtime
+            .rootfs_work("next verification", move |_| {
+                let _ = next_started.send(());
+                Ok(())
+            })
+            .await
+    });
+    // These turns execute on the only async worker while verification blocks.
+    tokio::task::yield_now().await;
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    assert_eq!(runtime.state.rootfs_work.available_permits(), 0);
+    assert!(matches!(
+        next_ready.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    release.send(()).unwrap();
+    io_test_timeout(next).await.unwrap().unwrap();
+    next_ready.await.unwrap();
+    assert_eq!(runtime.state.rootfs_work.available_permits(), 1);
+}
+
+async fn launch_mode(runtime: &AndroidProotRuntime, mode: u8) -> Result<(), MobileLinuxError> {
+    match mode {
+        0 => runtime.run(request()).await.map(|_| ()),
+        1 => runtime.spawn_background(request()).await.map(|_| ()),
+        2 => runtime
+            .open_pty(mobile_linux_api::PtyOpenRequest {
+                command: "/bin/true".into(),
+                args: vec![],
+                cwd: Some("/root".into()),
+                env: BTreeMap::new(),
+                size: mobile_linux_api::PtySize { cols: 80, rows: 24 },
+                mounts: vec![],
+            })
+            .await
+            .map(|_| ()),
+        3 => runtime
+            .open_raw_stdio(raw_request("true"))
+            .await
+            .map(|_| ()),
+        _ => unreachable!(),
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn every_launch_waits_for_rootfs_work_before_creating_a_task() {
+    let (_temp, runtime) = runtime();
+    let permit = runtime
+        .state
+        .rootfs_work
+        .clone()
+        .acquire_owned()
+        .await
+        .unwrap();
+    let mut callers = Vec::new();
+    for mode in 0..4 {
+        let execution_runtime = runtime.clone();
+        callers.push(tokio::spawn(async move {
+            launch_mode(&execution_runtime, mode).await
+        }));
+    }
+    tokio::task::yield_now().await;
+    assert!(runtime.list_tasks().await.unwrap().is_empty());
+    assert!(callers.iter().all(|caller| !caller.is_finished()));
+    fs::remove_file(runtime.state.config.active_root().join("bin/sh")).unwrap();
+    drop(permit);
+    for caller in callers {
+        assert!(matches!(
+            io_test_timeout(caller).await.unwrap(),
+            Err(MobileLinuxError::Integrity(_))
+        ));
+    }
+    assert!(runtime.list_tasks().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancelled_launch_waiting_for_verification_never_admits_a_child() {
+    let (_temp, runtime) = runtime();
+    let permit = runtime
+        .state
+        .rootfs_work
+        .clone()
+        .acquire_owned()
+        .await
+        .unwrap();
+    let mut callers = Vec::new();
+    for mode in 0..4 {
+        let execution_runtime = runtime.clone();
+        callers.push(tokio::spawn(async move {
+            launch_mode(&execution_runtime, mode).await
+        }));
+    }
+    tokio::task::yield_now().await;
+    for caller in callers {
+        caller.abort();
+        assert!(caller.await.unwrap_err().is_cancelled());
+    }
+    drop(permit);
+    runtime.prepare_execution_async().await.unwrap();
+    assert!(runtime.list_tasks().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn shutdown_revokes_every_queued_launch_and_later_execution_can_restart() {
+    let (_temp, runtime) = runtime();
+    let permit = runtime
+        .state
+        .rootfs_work
+        .clone()
+        .acquire_owned()
+        .await
+        .unwrap();
+    let mut callers = Vec::new();
+    for mode in 0..4 {
+        let execution_runtime = runtime.clone();
+        callers.push(tokio::spawn(async move {
+            launch_mode(&execution_runtime, mode).await
+        }));
+    }
+    tokio::task::yield_now().await;
+    assert!(callers.iter().all(|caller| !caller.is_finished()));
+    // Shutdown must revoke admission without waiting for the saturated blocking
+    // lane. None of these requests has registered a process or PTY task yet.
+    io_test_timeout(runtime.shutdown()).await.unwrap();
+    for caller in callers {
+        assert!(matches!(
+            io_test_timeout(caller).await.unwrap(),
+            Err(MobileLinuxError::InvalidRequest(detail)) if detail.contains("shutdown")
+        ));
+    }
+    assert!(runtime.list_tasks().await.unwrap().is_empty());
+    assert!(!runtime.state.booted.load(Ordering::Acquire));
+    drop(permit);
+    // Existing callers stay revoked when the lane becomes available. A new
+    // request after completed shutdown intentionally starts a fresh generation.
+    let mut restart = request();
+    restart.command = "/bin/sh".into();
+    restart.args = vec!["-c".into(), "printf restarted".into()];
+    let restarted = io_test_timeout(runtime.run(restart)).await.unwrap();
+    assert_eq!(restarted.exit_code, 0, "{}", restarted.stderr);
+    assert_eq!(restarted.stdout, "restarted");
+    assert_eq!(runtime.list_tasks().await.unwrap().len(), 1);
+    assert!(runtime.state.booted.load(Ordering::Acquire));
+    io_test_timeout(runtime.shutdown()).await.unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn completed_verification_token_cannot_register_after_shutdown() {
+    let (_temp, runtime) = runtime();
+    let admission = runtime.prepare_execution_async().await.unwrap();
+    runtime.shutdown().await.unwrap();
+    assert!(matches!(
+        admission.create_task("late", "true".into(), MobileLinuxTaskStatus::Running),
+        Err(MobileLinuxError::InvalidRequest(_))
+    ));
+    assert!(runtime.list_tasks().await.unwrap().is_empty());
+    assert!(!runtime.state.booted.load(Ordering::Acquire));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn shutdown_revokes_running_verification_and_its_blocking_owner_settles() {
+    let (_temp, runtime) = runtime();
+    let admission = runtime.execution_admission().unwrap();
+    let (release, wait) = std::sync::mpsc::channel();
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let caller = tokio::spawn(async move {
+        admission
+            .rootfs_work("running admission verification", move |runtime| {
+                let _ = started.send(());
+                let _ = wait.recv_timeout(Duration::from_secs(5));
+                runtime.prepare_execution()
+            })
+            .await?;
+        admission
+            .create_task("late", "true".into(), MobileLinuxTaskStatus::Running)
+            .map(|_| ())
+    });
+    io_test_timeout(ready).await.unwrap();
+    io_test_timeout(runtime.shutdown()).await.unwrap();
+    assert!(matches!(
+        io_test_timeout(caller).await.unwrap(),
+        Err(MobileLinuxError::InvalidRequest(_))
+    ));
+    assert_eq!(runtime.state.rootfs_work.available_permits(), 0);
+    release.send(()).unwrap();
+    io_test_timeout(runtime.rootfs_work("settle stale verification", |_| Ok(())))
+        .await
+        .unwrap();
+    assert!(runtime.list_tasks().await.unwrap().is_empty());
+    assert!(!runtime.state.booted.load(Ordering::Acquire));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancelled_shutdown_keeps_old_admissions_revoked_and_runtime_reusable() {
+    let (_temp, runtime) = runtime();
+    let permit = runtime
+        .state
+        .rootfs_work
+        .clone()
+        .acquire_owned()
+        .await
+        .unwrap();
+    let execution_runtime = runtime.clone();
+    let caller = tokio::spawn(async move { execution_runtime.run(request()).await });
+    tokio::task::yield_now().await;
+    let (ready, release) = runtime.state.snapshot_cleanups.pause_for_test();
+    io_test_timeout(ready).await.unwrap();
+    let shutdown_runtime = runtime.clone();
+    let shutdown = tokio::spawn(async move { shutdown_runtime.shutdown().await });
+    tokio::task::yield_now().await;
+    assert!(!shutdown.is_finished());
+    assert!(matches!(
+        runtime.prepare_execution_async().await,
+        Err(MobileLinuxError::InvalidRequest(_))
+    ));
+    shutdown.abort();
+    assert!(shutdown.await.unwrap_err().is_cancelled());
+    assert!(matches!(
+        io_test_timeout(caller).await.unwrap(),
+        Err(MobileLinuxError::InvalidRequest(_))
+    ));
+    release.send(()).unwrap();
+    runtime.state.snapshot_cleanups.settle().await.unwrap();
+    drop(permit);
+    let mut restart = request();
+    restart.command = "/bin/sh".into();
+    restart.args = vec!["-c".into(), "printf restarted".into()];
+    let restarted = io_test_timeout(runtime.run(restart)).await.unwrap();
+    assert_eq!(restarted.exit_code, 0, "{}", restarted.stderr);
+    assert_eq!(restarted.stdout, "restarted");
+    assert_eq!(runtime.list_tasks().await.unwrap().len(), 1);
+    runtime.shutdown().await.unwrap();
+}
+
+fn install_integrity_manifest(runtime: &AndroidProotRuntime) {
+    let files = [
+        (
+            "/bin/sh",
+            "#!/bin/sh\n",
+            "a8076d3d28d21e02012b20eaf7dbf75409a6277134439025f282e368e3305abf",
+        ),
+        (
+            "/etc/doas.conf",
+            "permit nopass lingxi as root\n",
+            "9d5d2f1cc5142cc7d39ed323895022dda68efccc17f8d3594ee8f1223826890f",
+        ),
+        (
+            "/etc/group",
+            "root:x:0:\nlingxi:x:1000:\n",
+            "14bd4cfee82ded74e8bec88e0cfd8a3017bcf435114d2215e5d752400663c156",
+        ),
+        (
+            "/etc/passwd",
+            "root:x:0:0:root:/root:/bin/sh\nlingxi:x:1000:1000:LingXi:/home/lingxi:/bin/sh\n",
+            "939c197a1e54cc84214411350a4463e2f2ef70fb3f4308123e7e50c100417d53",
+        ),
+        (
+            "/etc/shadow",
+            "root:!:0:0:99999:7:::\nlingxi:!:0:0:99999:7:::\n",
+            "fe902633a143dd6632c3b7e7fc6dcc0850d73bff76749f18c2b834e935aa2933",
+        ),
+    ];
+    let active = runtime.state.config.active_root();
+    let immutable_files: Vec<_> = files
+        .iter()
+        .map(|(path, contents, sha256)| {
+            let host = active.join(path.trim_start_matches('/'));
+            fs::create_dir_all(host.parent().unwrap()).unwrap();
+            fs::write(host, contents).unwrap();
+            serde_json::json!({
+                "path": path, "kind": "regular-file", "size_bytes": contents.len(), "sha256": sha256
+            })
+        })
+        .collect();
+    let writable_paths = mobile_linux_api::guest_paths::writable_roots_for_profile(
+        &runtime.state.config.brand_profile,
+    );
+    for path in &writable_paths {
+        fs::create_dir_all(active.join(path.trim_start_matches('/'))).unwrap();
+    }
+    let packages: Vec<_> = [
+        "busybox",
+        "git",
+        "openssh-client",
+        "python3",
+        "ca-certificates",
+    ]
+    .iter()
+    .map(|name| {
+        serde_json::json!({
+            "name": name, "version": "1", "license": "MIT", "architecture": "x86_64", "origin": name
+        })
+    })
+    .collect();
+    let manifest = serde_json::json!({
+        "schema_version": 2, "runtime": "android-proot", "platform": "android",
+        "abi": "x86_64", "rootfs_version": "test",
+        "brand_profile": runtime.state.config.brand_profile,
+        "archive": {"filename": "rootfs.tar", "size_bytes": 1, "sha256": "0".repeat(64)},
+        "packages": packages, "immutable_files": immutable_files, "writable_paths": writable_paths,
+        "executable_allowlist": [{"path": files[0].0, "sha256": files[0].2,
+            "size_bytes": files[0].1.len(), "kind": "interpreter"}]
+    });
+    fs::write(
+        runtime
+            .state
+            .config
+            .managed_root
+            .join("rootfs-manifest.json"),
+        serde_json::to_vec(&manifest).unwrap(),
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn successful_verification_never_skips_later_immutable_hash_checks() {
+    let (_temp, runtime) = runtime();
+    install_integrity_manifest(&runtime);
+    assert_eq!(
+        runtime.boot().await.unwrap().state,
+        mobile_linux_api::RootfsState::Ready
+    );
+    assert_eq!(
+        runtime.verify_rootfs().await.unwrap().state,
+        mobile_linux_api::RootfsState::Ready
+    );
+    fs::write(
+        runtime.state.config.active_root().join("bin/sh"),
+        b"#!/bin/xx\n",
+    )
+    .unwrap();
+    for mode in 0..4 {
+        let error = launch_mode(&runtime, mode).await.unwrap_err();
+        assert!(
+            matches!(error, MobileLinuxError::Integrity(detail) if detail.contains("hash mismatch"))
+        );
+    }
+    assert_eq!(
+        runtime.rootfs_status().await.unwrap().state,
+        mobile_linux_api::RootfsState::Corrupt
+    );
+    assert_eq!(
+        runtime.verify_rootfs().await.unwrap().state,
+        mobile_linux_api::RootfsState::Corrupt
+    );
+    assert!(runtime.list_tasks().await.unwrap().is_empty());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancelled_raw_close_retains_cleanup_until_shutdown_settles_it() {
+    let (temp, runtime) = runtime();
+    let source = temp.path().join("workspace");
+    fs::create_dir_all(&source).unwrap();
+    fs::write(source.join("file"), b"source data").unwrap();
+    let mut request = raw_request("printf ready; sleep 30");
+    request.mounts.push(MountSpec {
+        host_path: source.clone(),
+        guest_path: "/home/lingxi/.lingxi/source".into(),
+        read_only: true,
+        purpose: MountPurpose::External,
+    });
+    let handle = runtime.open_raw_stdio(request).await.unwrap();
+    let control = runtime.state.raw_stdio.lock().unwrap()[&handle.id].clone();
+    let snapshot = runtime
+        .state
+        .config
+        .app_sandbox_root
+        .join("cache/raw-stdio-snapshots")
+        .join(&handle.id);
+    let (ready, release) = runtime.state.snapshot_cleanups.pause_for_test();
+    io_test_timeout(ready).await.unwrap();
+    let closing_runtime = runtime.clone();
+    let close = tokio::spawn(async move { closing_runtime.close_raw_stdio(&handle).await });
+    io_test_timeout(async {
+        while !control.buffers.lock().unwrap().closed {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(kill(
+        Pid::from_raw(control.task.pid.load(Ordering::Acquire) as i32),
+        None
+    )
+    .is_err());
+    assert!(
+        snapshot.is_dir(),
+        "cleanup is still blocked after child and readers stop"
+    );
+    assert!(!close.is_finished());
+    close.abort();
+    assert!(close.await.unwrap_err().is_cancelled());
+    let shutdown_runtime = runtime.clone();
+    let shutdown = tokio::spawn(async move { shutdown_runtime.shutdown().await });
+    tokio::task::yield_now().await;
+    assert!(
+        !shutdown.is_finished(),
+        "shutdown must retain the cancelled close's cleanup"
+    );
+    release.send(()).unwrap();
+    io_test_timeout(shutdown).await.unwrap().unwrap();
+    assert!(!snapshot.exists());
+    assert_eq!(fs::read(source.join("file")).unwrap(), b"source data");
+}
+
 #[tokio::test]
 async fn run_drains_output_while_writing_large_stdin() {
     let (_temp, runtime) = runtime();
@@ -369,6 +793,9 @@ async fn wait_cancelled_startup(runtime: &AndroidProotRuntime, task: &TaskContro
         .config
         .app_sandbox_root
         .join("cache/raw-stdio-snapshots");
+    io_test_timeout(runtime.state.snapshot_cleanups.settle())
+        .await
+        .expect("cancelled startup cleanup settlement");
     assert!(!snapshots.exists() || fs::read_dir(snapshots).unwrap().next().is_none());
     io_test_timeout(runtime.shutdown())
         .await
@@ -462,13 +889,6 @@ fn cancel_queued_raw_snapshot(shutdown: bool) {
         let source = temp.path().join("source");
         fs::create_dir_all(&source).unwrap();
         fs::write(source.join("file"), b"snapshot input").unwrap();
-        let (release, wait) = std::sync::mpsc::channel();
-        let (started, ready) = tokio::sync::oneshot::channel();
-        let blocker = tokio::task::spawn_blocking(move || {
-            let _ = started.send(());
-            let _ = wait.recv();
-        });
-        ready.await.unwrap();
         let execution_runtime = runtime.clone();
         let mut request = raw_request("sleep 30");
         request.mounts.push(MountSpec {
@@ -477,7 +897,20 @@ fn cancel_queued_raw_snapshot(shutdown: bool) {
             read_only: true,
             purpose: MountPurpose::External,
         });
+        let snapshot_barrier = Arc::new(tokio::sync::Barrier::new(2));
+        *runtime.state.snapshot_start_barrier.lock().unwrap() = Some(snapshot_barrier.clone());
         let caller = tokio::spawn(async move { execution_runtime.open_raw_stdio(request).await });
+        // Verification now uses blocking work too. Saturate the pool only after
+        // verification and task registration, immediately before snapshot copy.
+        snapshot_barrier.wait().await;
+        let (release, wait) = std::sync::mpsc::channel();
+        let (started, ready) = tokio::sync::oneshot::channel();
+        let blocker = tokio::task::spawn_blocking(move || {
+            let _ = started.send(());
+            let _ = wait.recv();
+        });
+        ready.await.unwrap();
+        snapshot_barrier.wait().await;
         tokio::time::sleep(Duration::from_millis(30)).await;
         let pending = !caller.is_finished();
         let task = runtime.state.tasks.lock().unwrap().values().next().cloned();
@@ -543,7 +976,12 @@ async fn cancel_unaccepted_handle(raw: bool) {
     };
     std::future::poll_fn(|cx| {
         assert!(caller.as_mut().poll(cx).is_pending());
-        std::task::Poll::Ready(())
+        // Poll preparation to completion, then stop before accepting the handle.
+        if runtime.state.tasks.lock().unwrap().is_empty() {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
     })
     .await;
     let task = io_test_timeout(async {

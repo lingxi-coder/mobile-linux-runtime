@@ -5,7 +5,7 @@ use mobile_linux_api::{
 };
 use nix::sys::signal::Signal;
 use std::collections::VecDeque;
-use std::fs;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -60,9 +60,45 @@ impl AndroidProotRuntime {
             .app_sandbox_root
             .join("cache/raw-stdio-snapshots")
             .join(&id);
-        let mut snapshot_cleanup = SnapshotCleanup(Some(snapshot_root.clone()));
+        let snapshot_cleanup = self.state.snapshot_cleanups.owner(snapshot_root.clone())?;
+        let result = self
+            .open_raw_stdio_with_snapshot(
+                request,
+                id,
+                task,
+                snapshot_root,
+                snapshot_cleanup,
+                owner_permit,
+            )
+            .await;
+        if result.is_err() {
+            self.state.snapshot_cleanups.settle().await?;
+        }
+        result
+    }
+
+    async fn open_raw_stdio_with_snapshot(
+        &self,
+        request: RawStdioOpenRequest,
+        id: String,
+        task: Arc<TaskControl>,
+        snapshot_root: PathBuf,
+        snapshot_cleanup: Arc<SnapshotCleanup>,
+        owner_permit: tokio::sync::OwnedSemaphorePermit,
+    ) -> Result<RawStdioSessionHandle, MobileLinuxError> {
+        #[cfg(test)]
+        {
+            let barrier = self.state.snapshot_start_barrier.lock().unwrap().clone();
+            if let Some(barrier) = barrier {
+                barrier.wait().await;
+                barrier.wait().await;
+            }
+        }
         let snapshot_root_for_copy = snapshot_root.clone();
         let copy_task = task.clone();
+        // A running copy retains its own lease if the async startup owner is
+        // dropped. Its final release can only enqueue deletion after writes stop.
+        let copy_cleanup = snapshot_cleanup.clone();
         let request_mounts = request.mounts.clone();
         // 0 = queued, 1 = running, 2 = cancelled before admission. Tokio's
         // blocking pool does not resolve even an aborted queued job until a
@@ -70,6 +106,7 @@ impl AndroidProotRuntime {
         let copy_phase = Arc::new(AtomicU8::new(0));
         let worker_phase = copy_phase.clone();
         let mut copy = tokio::task::spawn_blocking(move || {
+            let _copy_cleanup = copy_cleanup;
             if worker_phase
                 .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
@@ -102,46 +139,9 @@ impl AndroidProotRuntime {
                 }
             }
         }.map_err(|error| MobileLinuxError::Io(format!("join LSP workspace snapshot: {error}")))?;
-        let (prepared_mounts, snapshot_roots) = match snapshot_result {
-            Ok(value) => value,
-            Err(error) => {
-                let _ = fs::remove_dir_all(&snapshot_root);
-                self.finish_task(
-                    &id,
-                    &task,
-                    if task.cancel_requested.load(Ordering::Acquire) {
-                        MobileLinuxTaskStatus::Cancelled
-                    } else {
-                        MobileLinuxTaskStatus::Failed
-                    },
-                    None,
-                    Some(error.to_string()),
-                );
-                return Err(error);
-            }
-        };
+        let (prepared_mounts, _snapshot_roots) = snapshot_result?;
         check_snapshot_cancelled(&task.cancel_requested)?;
-        let mounts =
-            match self.execution_mounts(&prepared_mounts, ForegroundMountMode::ExplicitOnly) {
-                Ok(mounts) => mounts,
-                Err(error) => {
-                    for root in &snapshot_roots {
-                        let _ = fs::remove_dir_all(root);
-                    }
-                    self.finish_task(
-                        &id,
-                        &task,
-                        if task.cancel_requested.load(Ordering::Acquire) {
-                            MobileLinuxTaskStatus::Cancelled
-                        } else {
-                            MobileLinuxTaskStatus::Failed
-                        },
-                        None,
-                        Some(error.to_string()),
-                    );
-                    return Err(error);
-                }
-            };
+        let mounts = self.execution_mounts(&prepared_mounts, ForegroundMountMode::ExplicitOnly)?;
         let command_request = LinuxCommandRequest {
             command: request.command,
             args: request.args,
@@ -153,29 +153,9 @@ impl AndroidProotRuntime {
             resource_limits: request.resource_limits,
             mounts: mounts.clone(),
         };
-        let spawned = match self
+        let spawned = self
             .spawn_child_with_mounts(&command_request, &mounts)
-            .await
-        {
-            Ok(spawned) => spawned,
-            Err(error) => {
-                for root in &snapshot_roots {
-                    let _ = fs::remove_dir_all(root);
-                }
-                self.finish_task(
-                    &id,
-                    &task,
-                    if task.cancel_requested.load(Ordering::Acquire) {
-                        MobileLinuxTaskStatus::Cancelled
-                    } else {
-                        MobileLinuxTaskStatus::Failed
-                    },
-                    None,
-                    Some(error.to_string()),
-                );
-                return Err(error);
-            }
-        };
+            .await?;
         let SpawnedChild {
             mut child,
             enforcement,
@@ -212,7 +192,6 @@ impl AndroidProotRuntime {
             stop,
             worker: Mutex::new(None),
             buffers: buffers.clone(),
-            snapshot_roots,
             stop_gate: tokio::sync::Mutex::new(()),
             stop_result: Mutex::new(None),
             stop_completion: Mutex::new(None),
@@ -306,6 +285,10 @@ impl AndroidProotRuntime {
                 .or_else(|| stdout_result.err())
                 .or_else(|| stderr_result.err());
             let detail = detail.or_else(|| error.as_ref().map(ToString::to_string));
+            // The child and all pipe owners have stopped. Queue deletion before
+            // publishing a terminal task so shutdown's settlement barrier also
+            // covers a close caller cancelled after removing its control.
+            drop(snapshot_cleanup);
             runtime.finish_task(
                 &reaper_id,
                 &task,
@@ -319,12 +302,15 @@ impl AndroidProotRuntime {
             );
             // Publish closure only after the child is reaped and BOTH readers
             // have reached EOF (or their explicit errors have been recorded).
-            let mut guard = buffers.lock().expect("raw stdio buffers mutex");
-            guard.exit_code = exit_code;
-            guard.error = error.clone();
-            guard.stdout_eof = stdout_eof;
-            guard.stderr_eof = stderr_eof;
-            guard.closed = true;
+            {
+                let mut guard = buffers.lock().expect("raw stdio buffers mutex");
+                guard.exit_code = exit_code;
+                guard.error = error.clone();
+                guard.stdout_eof = stdout_eof;
+                guard.stderr_eof = stderr_eof;
+                guard.closed = true;
+            }
+            runtime.state.snapshot_cleanups.settle().await?;
             error.map_or(Ok(()), Err)
         });
         *control.worker.lock().expect("raw stdio worker mutex") = Some(worker);
@@ -333,7 +319,6 @@ impl AndroidProotRuntime {
             .lock()
             .expect("mobile-linux raw stdio mutex")
             .insert(id.clone(), control);
-        snapshot_cleanup.0 = None;
         Ok(RawStdioSessionHandle { id, enforcement })
     }
 }
@@ -390,7 +375,7 @@ impl AndroidProotRuntime {
             }
             sessions.remove(id);
         }
-        Self::dispose_raw_control(control.clone()).await?;
+        self.dispose_raw_control(control.clone()).await?;
         Ok(())
     }
 
@@ -531,6 +516,7 @@ pub(super) fn raw_stdio_stop_capacity() -> Arc<tokio::sync::Semaphore> {
 
 impl AndroidProotRuntime {
     pub(super) async fn dispose_raw_control(
+        &self,
         control: Arc<RawStdioControl>,
     ) -> Result<(), MobileLinuxError> {
         // Never wait on a writer's pipe or mutex before signalling the child.
@@ -543,14 +529,13 @@ impl AndroidProotRuntime {
             .expect("raw stdio worker mutex")
             .take();
         let result = match worker {
-            Some(worker) => worker.await.map_err(|error| {
-                MobileLinuxError::Io(format!("raw stdio owner failed: {error}"))
-            })?,
+            Some(worker) => worker
+                .await
+                .map_err(|error| MobileLinuxError::Io(format!("raw stdio owner failed: {error}")))
+                .and_then(|result| result),
             None => Ok(()),
         };
-        for root in &control.snapshot_roots {
-            let _ = fs::remove_dir_all(root);
-        }
+        self.state.snapshot_cleanups.settle().await?;
         result
     }
 }

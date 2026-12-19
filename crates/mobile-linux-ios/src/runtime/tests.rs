@@ -1760,7 +1760,10 @@ fn branded_projects_mount_is_exact_without_exposing_other_config() {
         .join(".lingxi-workspaces/projects");
     fs::create_dir_all(&config.workspace_host_path).unwrap();
     let projects = validate_mount(&config.default_workspace_mount(), &config).unwrap();
-    assert_eq!(projects.guest_path, "/home/lingxi/.lingxi-workspaces/projects");
+    assert_eq!(
+        projects.guest_path,
+        "/home/lingxi/.lingxi-workspaces/projects"
+    );
     assert_eq!(
         projects.host_path,
         fs::canonicalize(&config.workspace_host_path).unwrap()
@@ -1844,7 +1847,10 @@ fn explicit_project_grants_cover_managed_roots_without_granting_siblings() {
 fn project_mount_grants_are_exact_profile_mapped_and_config_scoped() {
     let temp = tempfile::tempdir().expect("tempdir");
     let config = test_config(&temp.path().join("app"));
-    let grant = project_mount(&config, ".lingxi-workspaces/apps/agent-wake-acceptance-abc-123");
+    let grant = project_mount(
+        &config,
+        ".lingxi-workspaces/apps/agent-wake-acceptance-abc-123",
+    );
     let config = config_with_project_mounts(config, vec![grant.clone()]).expect("valid grant");
 
     assert!(validate_mount(&grant, &config).is_ok());
@@ -1879,7 +1885,8 @@ fn project_mount_grants_are_exact_profile_mapped_and_config_scoped() {
 
     let wrong_profile = MountSpec {
         host_path: grant.host_path.clone(),
-        guest_path: "/home/another-user/.lingxi-workspaces/apps/agent-wake-acceptance-abc-123".into(),
+        guest_path: "/home/another-user/.lingxi-workspaces/apps/agent-wake-acceptance-abc-123"
+            .into(),
         ..grant.clone()
     };
     assert!(config_with_project_mounts(config.clone(), vec![wrong_profile]).is_err());
@@ -1906,7 +1913,10 @@ fn project_grants_follow_the_selected_nondefault_brand_profile() {
     let grant = project_mount(&config, ".atlas-workspaces/apps/project/source");
     let config = config_with_project_mounts(config, vec![grant.clone()]).expect("valid grant");
 
-    assert_eq!(grant.guest_path, "/home/atlas/.atlas-workspaces/apps/project/source");
+    assert_eq!(
+        grant.guest_path,
+        "/home/atlas/.atlas-workspaces/apps/project/source"
+    );
     assert_eq!(
         grant.host_path,
         normalize_host_path(&config.managed_root, "managed_root")
@@ -1947,7 +1957,10 @@ fn project_mount_grant_list_is_bounded() {
 fn project_mount_grants_reject_symlink_sources_and_alias_requests() {
     let temp = tempfile::tempdir().expect("tempdir");
     let config = test_config(&temp.path().join("app"));
-    let grant = project_mount(&config, ".lingxi-workspaces/apps/agent-wake-acceptance-symlink");
+    let grant = project_mount(
+        &config,
+        ".lingxi-workspaces/apps/agent-wake-acceptance-symlink",
+    );
     let app_root = grant.host_path.parent().expect(".apps parent");
     let alias = app_root.join("symlink-alias");
     std::os::unix::fs::symlink(&grant.host_path, &alias).expect("create source symlink");
@@ -1974,7 +1987,10 @@ async fn project_grants_are_seeded_configurable_and_required_before_per_run_use(
 
     let temp = tempfile::tempdir().expect("tempdir");
     let base = test_config(&temp.path().join("app"));
-    let grant = project_mount(&base, ".lingxi-workspaces/apps/agent-wake-acceptance-runtime");
+    let grant = project_mount(
+        &base,
+        ".lingxi-workspaces/apps/agent-wake-acceptance-runtime",
+    );
     let second = project_mount(&base, ".lingxi-workspaces/apps/another-acceptance-app");
     let config = config_with_project_mounts(base, vec![grant.clone(), second.clone()])
         .expect("valid grants");
@@ -2007,7 +2023,10 @@ async fn failed_project_mount_reconfiguration_hides_uncertain_table_until_repair
 
     let temp = tempfile::tempdir().expect("tempdir");
     let base = test_config(&temp.path().join("app"));
-    let grant = project_mount(&base, ".lingxi-workspaces/apps/agent-wake-acceptance-failure");
+    let grant = project_mount(
+        &base,
+        ".lingxi-workspaces/apps/agent-wake-acceptance-failure",
+    );
     let config = config_with_project_mounts(base, vec![grant.clone()]).expect("valid grant");
     let mut runtime = IosIshRuntime::new_state(config);
     let transport = Arc::new(TestProcessTransport::default());
@@ -2044,7 +2063,10 @@ async fn mount_reconfiguration_preserves_live_scope_when_native_rejects_active_p
 
     let temp = tempfile::tempdir().expect("tempdir");
     let base = test_config(&temp.path().join("app"));
-    let grant = project_mount(&base, ".lingxi-workspaces/apps/agent-wake-acceptance-running");
+    let grant = project_mount(
+        &base,
+        ".lingxi-workspaces/apps/agent-wake-acceptance-running",
+    );
     let config = config_with_project_mounts(base, vec![grant.clone()]).expect("valid grant");
     let mut runtime = IosIshRuntime::new_state(config);
     let transport = Arc::new(TestProcessTransport::default());
@@ -2669,7 +2691,10 @@ fn different_workspaces_share_one_kernel_but_distinct_session_state() {
 fn project_grant_changes_create_a_new_session_without_changing_kernel_identity() {
     let dir = tempfile::tempdir().unwrap();
     let base = test_config(dir.path());
-    let grant = project_mount(&base, ".lingxi-workspaces/apps/agent-wake-acceptance-session");
+    let grant = project_mount(
+        &base,
+        ".lingxi-workspaces/apps/agent-wake-acceptance-session",
+    );
     let with_grant =
         config_with_project_mounts(base.clone(), vec![grant.clone()]).expect("valid Project grant");
     let without_grant = base;

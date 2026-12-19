@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Reproducible iSH native support. All mutable work is confined to explicit cache/output."""
 import argparse, hashlib, json, os, pathlib, plistlib, shutil, sqlite3, stat, struct, subprocess, sys, tarfile, tempfile
+from contextlib import closing
 sys.dont_write_bytecode = True
 from sdk_artifact_identity import source_identity
 P=pathlib.Path
@@ -9,7 +10,12 @@ PINS=SDK/'native/ios/sources.json'
 def run(args, **kwargs):
     print('+', ' '.join(map(str,args)),flush=True)
     return subprocess.run(list(map(str,args)),check=True,**kwargs)
-def sha(path): return hashlib.sha256(path.read_bytes()).hexdigest()
+def sha(path):
+    digest = hashlib.sha256()
+    with path.open('rb') as source:
+        for chunk in iter(lambda: source.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
 def tool(command): return subprocess.check_output(command,text=True).strip()
 def copytree(src,dst): shutil.copytree(src,dst,dirs_exist_ok=True)
 def apply_source_patch(root,name):
@@ -187,7 +193,7 @@ def framework(output,cache,configuration,simulator_only):
 
 def verify_fakefs_root(rootfs):
     database = (rootfs/'meta.db').resolve(strict=True)
-    with sqlite3.connect(database.as_uri()+'?mode=ro', uri=True) as connection:
+    with closing(sqlite3.connect(database.as_uri()+'?mode=ro', uri=True)) as connection:
         row = connection.execute("select stat from paths join stats using(inode) where path=x''").fetchone()
     if row is None or len(row[0]) != 16:
         raise ValueError('fakefs root metadata is missing or malformed')
@@ -196,37 +202,131 @@ def verify_fakefs_root(rootfs):
         raise ValueError('fakefs root must have directory type, not just permission bits')
     return mode
 
+def rootfs_tree_hashes(root, follow_symlinks=False):
+    """Hash the exact staged tree, including empty directories and permission bits."""
+    entries = {}
+    def visit(path, relative):
+        metadata = path.stat() if follow_symlinks else path.lstat()
+        mode = metadata.st_mode
+        if stat.S_ISREG(mode):
+            entries[relative] = {'mode': mode, 'sha256': sha(path)}
+        elif stat.S_ISDIR(mode):
+            entries[relative] = {'mode': mode}
+            for child in sorted(path.iterdir()):
+                visit(child, child.name if relative == '.' else relative+'/'+child.name)
+        else:
+            raise ValueError('rootfs cache requires regular files and directories: '+str(path))
+    visit(root, '.')
+    return entries
+
+def rootfs_cache_inputs(archive, profile, native_output, fakefsify, brand_profile):
+    paths = [PINS, SDK/'docs/toolchains/runtime-pins.json', SDK/'scripts/lib/ios_native_build.py',
+             SDK/'scripts/build/prepare-ios-rootfs.sh']
+    paths += [path for path in (SDK/'scripts/rootfs').rglob('*') if path.is_file() and path.suffix in ('.py', '.sh')]
+    native_resources = {name: rootfs_tree_hashes(native_output/'resources'/name, follow_symlinks=True)
+                        for name in ('RootfsPatch.bundle', 'libvdso.so.elf')}
+    return {'archive_sha256': sha(archive), 'profile': profile, 'brand_profile': brand_profile,
+            'source_files': {path.relative_to(SDK).as_posix(): sha(path) for path in paths},
+            'fakefsify_sha256': sha(fakefsify), 'fakefsify_mode': fakefsify.stat().st_mode,
+            'native_resources': native_resources,
+            'rootfs_version': json.loads((SDK/'docs/toolchains/runtime-pins.json').read_text())['rootfs_version']}
+
+def rootfs_artifact_hashes(output):
+    return {'resources': rootfs_tree_hashes(output/'resources'),
+            'guest_user_archive': rootfs_tree_hashes(output/'guest-user-rootfs.tar.gz')}
+
+def rootfs_manifest(output, inputs, artifacts):
+    resources = output/'resources'
+    return {'schema_version':1,'platform':'ios','guest_abi':'aarch64','rootfs_version':inputs['rootfs_version'],
+            'rootfs_zip_sha256':artifacts['resources']['alpine-rootfs.zip']['sha256'],
+            'source_archive_sha256':inputs['archive_sha256'],
+            'guest_user_archive_sha256':artifacts['guest_user_archive']['.']['sha256'],
+            'source_manifest_sha256':inputs['source_files'][PINS.relative_to(SDK).as_posix()],
+            'brand_profile':inputs['brand_profile'],
+            'resources':{'rootfs_zip':str(resources/'alpine-rootfs.zip'),'rootfs_dir':str(resources/'alpine-rootfs'),
+                         'default_mount':str(resources/'default_mount'),'vdso':str(resources/'libvdso.so.elf')}}
+
+def reusable_rootfs_stage(output, inputs):
+    try:
+        if any(path.is_symlink() for path in (output/'rootfs-cache.json', output/'manifest.json')):
+            return False
+        record = json.loads((output/'rootfs-cache.json').read_text())
+        if record.get('schema_version') != 1 or record.get('inputs') != inputs:
+            return False
+        artifacts = rootfs_artifact_hashes(output)
+        if record.get('artifacts') != artifacts:
+            return False
+        expected = rootfs_manifest(output, inputs, artifacts)
+        main = json.loads((output/'manifest.json').read_text())
+        # The application adds these two fields after the SDK stages the rootfs.
+        if {key: value for key, value in main.items() if key not in ('sdk_source', 'alpine_version')} != expected:
+            return False
+        if json.loads((output/'resources/linux-runtime-manifest.json').read_text()) != expected:
+            return False
+        verify_fakefs_root(output/'resources/alpine-rootfs')
+        return True
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, sqlite3.Error):
+        return False
+
+def remove_rootfs_artifact(path):
+    try: mode = path.lstat().st_mode
+    except FileNotFoundError: return
+    if stat.S_ISDIR(mode): shutil.rmtree(path)
+    else: path.unlink()
+
 def rootfs(archive,output,cache,native_output,profile,expected_sha256):
     output.mkdir(parents=True,exist_ok=True)
     run(['python3',SDK/'scripts/rootfs/verify-rootfs-profile.py','--archive',archive,'--arch','aarch64','--profile',profile,'--sha256',expected_sha256,'--receipt',output/'archive-verification.json'])
     work,ish,glue=prepare(cache);build=work/'build-host';env=os.environ.copy();env.pop('IPHONEOS_DEPLOYMENT_TARGET',None);env['LC_ALL']='en_US.UTF-8'
     if not (build/'build.ninja').exists():run(['meson','setup',build,ish,'--buildtype=release','-Dlog=','-Dkernel=ish','-Dengine=asbestos','-Dguest_arch=arm64'],env=env)
     run(['ninja','-C',build,'tools/fakefsify'],env=env)
-    output.mkdir(parents=True,exist_ok=True);resources=output/'resources';resources.mkdir(exist_ok=True)
-    dest=resources/'alpine-rootfs'
-    if dest.exists():shutil.rmtree(dest)
-    # Verify the official input first, then apply the shared, hashed account layer.
-    user_archive=output/'guest-user-rootfs.tar.gz'
-    run(['python3',SDK/'scripts/rootfs/guest_user.py','--archive',archive,'--output',user_archive,'--arch','aarch64','--cache',cache/'guest-user-apks'])
-    run([build/'tools/fakefsify',user_archive,dest],env=env)
-    verify_fakefs_root(dest)
-    (resources/'default_mount').mkdir(exist_ok=True)
-    for name in ['RootfsPatch.bundle','libvdso.so.elf']:
-        src=native_output/'resources'/name
-        if src.is_dir():copytree(src,resources/name)
-        else:shutil.copy2(src,resources/name)
-    zip_path=resources/'alpine-rootfs.zip'
-    if zip_path.exists():zip_path.unlink()
-    run(['ditto','-c','-k','--sequesterRsrc','--keepParent',dest,zip_path])
-    # The account layer above uses guest_user.py's default profile. Bind that
-    # exact identity to the ZIP and place the sidecar beside it for native FFI.
     sys.path.insert(0, str(SDK/'scripts/rootfs'))
     from guest_user import DEFAULT_PROFILE
     selected = DEFAULT_PROFILE.validate()
-    manifest = {'schema_version':1,'platform':'ios','guest_abi':'aarch64','rootfs_version':json.loads((SDK/'docs/toolchains/runtime-pins.json').read_text())['rootfs_version'],'rootfs_zip_sha256':sha(zip_path),'source_archive_sha256':sha(archive),'guest_user_archive_sha256':sha(user_archive),'source_manifest_sha256':sha(PINS),'brand_profile':{'brand_id':selected.brand_id,'linux_user':selected.linux_user,'config_dir_name':selected.config_dir_name},'resources':{'rootfs_zip':str(zip_path),'rootfs_dir':str(dest),'default_mount':str(resources/'default_mount'),'vdso':str(resources/'libvdso.so.elf')}}
+    brand_profile = {'brand_id':selected.brand_id,'linux_user':selected.linux_user,'config_dir_name':selected.config_dir_name}
+    inputs = rootfs_cache_inputs(archive, profile, native_output, build/'tools/fakefsify', brand_profile)
+    if inputs['archive_sha256'] != expected_sha256:
+        raise ValueError('archive changed after profile verification')
+    if reusable_rootfs_stage(output, inputs):
+        print('Reusing verified iOS rootfs stage: '+str(output), flush=True)
+        return
+    output.mkdir(parents=True,exist_ok=True);resources=output/'resources';resources.mkdir(exist_ok=True)
+    if resources.is_symlink(): raise ValueError('rootfs resources must not be a symlink')
+    remove_rootfs_artifact(output/'rootfs-cache.json')
+    dest=resources/'alpine-rootfs'
+    remove_rootfs_artifact(dest)
+    # Verify the official input first, then apply the shared, hashed account layer.
+    user_archive=output/'guest-user-rootfs.tar.gz'
+    remove_rootfs_artifact(user_archive)
+    run(['python3',SDK/'scripts/rootfs/guest_user.py','--archive',archive,'--output',user_archive,'--arch','aarch64','--cache',cache/'guest-user-apks'])
+    run([build/'tools/fakefsify',user_archive,dest],env=env)
+    verify_fakefs_root(dest)
+    remove_rootfs_artifact(resources/'default_mount')
+    (resources/'default_mount').mkdir()
+    for name in ['RootfsPatch.bundle','libvdso.so.elf']:
+        src=native_output/'resources'/name
+        remove_rootfs_artifact(resources/name)
+        if src.is_dir():copytree(src,resources/name)
+        else:shutil.copy2(src,resources/name)
+    zip_path=resources/'alpine-rootfs.zip'
+    remove_rootfs_artifact(zip_path)
+    run(['ditto','-c','-k','--sequesterRsrc','--keepParent',dest,zip_path])
+    # The account layer above uses guest_user.py's default profile. Bind that
+    # exact identity to the ZIP and place the sidecar beside it for native FFI.
+    # The sidecar is written after the payload hash pass to avoid a hash cycle.
+    sidecar = resources/'linux-runtime-manifest.json'
+    remove_rootfs_artifact(sidecar)
+    artifacts = rootfs_artifact_hashes(output)
+    manifest = rootfs_manifest(output, inputs, artifacts)
     manifest_text = json.dumps(manifest, indent=2)+'\n'
+    remove_rootfs_artifact(output/'manifest.json')
     (output/'manifest.json').write_text(manifest_text)
-    (resources/'linux-runtime-manifest.json').write_text(manifest_text)
+    sidecar.write_text(manifest_text)
+    artifacts['resources']['linux-runtime-manifest.json'] = rootfs_tree_hashes(sidecar)['.']
+    receipt = {'schema_version': 1, 'inputs': inputs, 'artifacts': artifacts}
+    with tempfile.NamedTemporaryFile(mode='w', dir=output, prefix='.rootfs-cache-', delete=False) as staged:
+        json.dump(receipt, staged, indent=2); staged.write('\n')
+    os.replace(staged.name, output/'rootfs-cache.json')
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('action',choices=['native','framework','rootfs']);parser.add_argument('--output',type=P,required=True);parser.add_argument('--cache',type=P,required=True);parser.add_argument('--configuration',choices=['Debug','Release'],default='Release');parser.add_argument('--simulator-only',action='store_true');parser.add_argument('--kind',choices=['native-support'],default='native-support');parser.add_argument('--archive',type=P);parser.add_argument('--native-output',type=P);parser.add_argument('--profile',choices=['base','toolchain'],default='toolchain');parser.add_argument('--expected-archive-sha256');args=parser.parse_args();args.output=args.output.resolve();args.cache=args.cache.resolve();args.cache.mkdir(parents=True,exist_ok=True)

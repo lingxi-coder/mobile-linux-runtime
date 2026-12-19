@@ -46,11 +46,19 @@ impl MobileLinuxRuntime for AndroidProotRuntime {
     }
 
     async fn boot(&self) -> Result<RootfsStatus, MobileLinuxError> {
-        self.prepare_execution()?;
-        Ok(self.rootfs_snapshot())
+        let admission = self.execution_admission()?;
+        let status = admission
+            .rootfs_work("rootfs boot", |runtime| {
+                runtime.prepare_execution()?;
+                Ok(runtime.rootfs_snapshot())
+            })
+            .await?;
+        admission.complete_boot()?;
+        Ok(status)
     }
 
     async fn shutdown(&self) -> Result<(), MobileLinuxError> {
+        let _admission = self.begin_shutdown();
         let pty_ids: HashSet<_> = self
             .state
             .ptys
@@ -104,6 +112,9 @@ impl MobileLinuxRuntime for AndroidProotRuntime {
                 errors.push(error.to_string());
             }
         }
+        if let Err(error) = self.state.snapshot_cleanups.settle().await {
+            errors.push(error.to_string());
+        }
         self.state.booted.store(false, Ordering::Release);
         if errors.is_empty() {
             Ok(())
@@ -135,12 +146,12 @@ impl MobileLinuxRuntime for AndroidProotRuntime {
         request: LinuxCommandRequest,
     ) -> Result<LinuxProcessHandle, MobileLinuxError> {
         validate_request(&request, &self.state.config.brand_profile)?;
-        self.prepare_execution()?;
-        let (id, task) = self.create_task(
+        let admission = self.prepare_execution_async().await?;
+        let (id, task) = admission.create_task(
             "bg",
             display_command(&request.command, &request.args),
             MobileLinuxTaskStatus::Backgrounded,
-        );
+        )?;
         let (stop, mut stopped) = tokio::sync::watch::channel(false);
         let mut cancellation = CallerCancellation {
             task: task.clone(),
@@ -249,7 +260,7 @@ impl MobileLinuxRuntime for AndroidProotRuntime {
         request: PtyOpenRequest,
     ) -> Result<PtySessionHandle, MobileLinuxError> {
         validate_pty_request(&request, &self.state.config.brand_profile)?;
-        self.prepare_execution()?;
+        let admission = self.prepare_execution_async().await?;
         let mounts = self.execution_mounts(&request.mounts, ForegroundMountMode::Merged)?;
         let (program, args, env) = self.build_pty_invocation(
             &request.command,
@@ -258,11 +269,11 @@ impl MobileLinuxRuntime for AndroidProotRuntime {
             &request.env,
             &mounts,
         )?;
-        let (id, task) = self.create_task(
+        let (id, task) = admission.create_task(
             "pty",
             display_command(&request.command, &request.args),
             MobileLinuxTaskStatus::Running,
-        );
+        )?;
         let spawned = platform_pty::spawn_pty_process(
             &program,
             &args,
@@ -367,7 +378,7 @@ impl MobileLinuxRuntime for AndroidProotRuntime {
     ) -> Result<RawStdioSessionHandle, MobileLinuxError> {
         let cwd = super::mounts::required_cwd(request.cwd.as_deref())?;
         super::mounts::validate_guest_path(cwd)?;
-        self.prepare_execution()?;
+        let admission = self.prepare_execution_async().await?;
         let executor = super::raw_stdio::raw_stdio_stop_executor()?;
         // Reserve cleanup capacity before a process can be created. An
         // admitted session must never lose its ability to request stop.
@@ -377,7 +388,7 @@ impl MobileLinuxRuntime for AndroidProotRuntime {
                 MobileLinuxError::ResourceLimitExceeded("raw stdio owner capacity exhausted".into())
             })?;
         let (id, task) =
-            self.create_raw_stdio_task(display_command(&request.command, &request.args))?;
+            admission.create_raw_stdio_task(display_command(&request.command, &request.args))?;
         let (stop, mut stopped) = tokio::sync::watch::channel(false);
         let mut cancellation = CallerCancellation {
             task: task.clone(),
@@ -670,36 +681,50 @@ impl MobileLinuxRuntime for AndroidProotRuntime {
     }
 
     async fn rootfs_status(&self) -> Result<RootfsStatus, MobileLinuxError> {
-        Ok(self.rootfs_snapshot())
+        self.rootfs_work("rootfs status", |runtime| Ok(runtime.rootfs_snapshot()))
+            .await
     }
 
     async fn verify_rootfs(&self) -> Result<RootfsStatus, MobileLinuxError> {
-        let manifest = self.load_rootfs_manifest()?;
-        Ok(self.rootfs_store().status(&manifest))
+        self.rootfs_work("rootfs verification", |runtime| {
+            let manifest = runtime.load_rootfs_manifest()?;
+            Ok(runtime.rootfs_store().status(&manifest))
+        })
+        .await
     }
 
     async fn repair_rootfs(&self) -> Result<RootfsStatus, MobileLinuxError> {
-        let manifest = self.load_rootfs_manifest()?;
-        let store = self.rootfs_store();
-        let status = store
-            .recover_interrupted_activation(&manifest)
-            .map_err(rootfs_store_error)?;
-        if matches!(status.state, RootfsState::Ready) || status.staged_root.is_none() {
-            return Ok(status);
-        }
-        store
-            .activate_staged_rootfs(&manifest)
-            .map_err(rootfs_store_error)
+        self.rootfs_work("rootfs repair", |runtime| {
+            let manifest = runtime.load_rootfs_manifest()?;
+            let store = runtime.rootfs_store();
+            let status = store
+                .recover_interrupted_activation(&manifest)
+                .map_err(rootfs_store_error)?;
+            if matches!(status.state, RootfsState::Ready) || status.staged_root.is_none() {
+                return Ok(status);
+            }
+            store
+                .activate_staged_rootfs(&manifest)
+                .map_err(rootfs_store_error)
+        })
+        .await
     }
 
     async fn reset_rootfs(&self) -> Result<RootfsStatus, MobileLinuxError> {
-        let manifest = self.load_rootfs_manifest()?;
+        let manifest = self
+            .rootfs_work("load reset rootfs manifest", |runtime| {
+                runtime.load_rootfs_manifest()
+            })
+            .await?;
         self.shutdown().await?;
-        let store = self.rootfs_store();
-        store
-            .reset_writable_state(&manifest)
-            .map_err(rootfs_store_error)?;
-        Ok(store.status(&manifest))
+        self.rootfs_work("rootfs reset", move |runtime| {
+            let store = runtime.rootfs_store();
+            store
+                .reset_writable_state(&manifest)
+                .map_err(rootfs_store_error)?;
+            Ok(store.status(&manifest))
+        })
+        .await
     }
 
     async fn configure_mounts(&self, mounts: Vec<MountSpec>) -> Result<(), MobileLinuxError> {

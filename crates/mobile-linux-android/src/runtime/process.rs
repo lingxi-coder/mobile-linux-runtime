@@ -226,13 +226,13 @@ impl AndroidProotRuntime {
         sink: Option<Arc<dyn ProcessStreamSink>>,
     ) -> Result<LinuxCommandResult, MobileLinuxError> {
         validate_request(&request, &self.state.config.brand_profile)?;
-        self.prepare_execution()?;
+        let admission = self.prepare_execution_async().await?;
         let mounts = self.execution_mounts(&request.mounts, ForegroundMountMode::Merged)?;
-        let (id, task) = self.create_task(
+        let (id, task) = admission.create_task(
             "task",
             display_command(&request.command, &request.args),
             MobileLinuxTaskStatus::Running,
-        );
+        )?;
         let (stop, stopped) = tokio::sync::watch::channel(false);
         let mut cancellation = CallerCancellation {
             task: task.clone(),

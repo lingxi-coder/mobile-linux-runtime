@@ -541,6 +541,7 @@ pub(super) fn raw_stdio_close_progress(
     Ok((envelope.closed, envelope.error.map(native_error_to_mobile)))
 }
 
+#[cfg(test)]
 pub(super) fn parse_raw_stdio_read_response(
     json: &str,
 ) -> Result<RawStdioReadResult, MobileLinuxError> {

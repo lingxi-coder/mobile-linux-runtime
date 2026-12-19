@@ -4,14 +4,13 @@ use mobile_linux_api::{
     MobileLinuxTaskStatus, MountSpec, RawStdioStopResult,
 };
 use std::collections::{HashMap, VecDeque};
-use std::fs;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, ChildStdin};
 
+use admission::{ExecutionAdmission, ExecutionLifecycle};
 pub use config::AndroidProotRuntimeConfig;
 use mounts::{
     check_snapshot_cancelled, snapshot_read_only_mounts, validate_mount, validate_pty_request,
@@ -20,7 +19,9 @@ use mounts::{
 use process::{requested_memory_limit_bytes, terminate_and_reap, terminate_group, wait_for_child};
 use raw_stdio::{raw_stdin_closed, wait_raw_stop};
 use rootfs::{executable_regular_file, rootfs_store_error};
+use snapshot_cleanup::{SnapshotCleanup, SnapshotCleanups};
 use streaming::{join_reader, read_stderr, read_stdout};
+mod admission;
 mod background;
 mod config;
 mod implementation;
@@ -29,6 +30,7 @@ mod process;
 mod pty;
 mod raw_stdio;
 mod rootfs;
+mod snapshot_cleanup;
 mod streaming;
 
 const MAX_EVENTS: usize = 4096;
@@ -99,7 +101,6 @@ struct RawStdioControl {
     stop: tokio::sync::watch::Sender<bool>,
     worker: Mutex<Option<tokio::task::JoinHandle<Result<(), MobileLinuxError>>>>,
     buffers: Arc<Mutex<RawStdioBuffers>>,
-    snapshot_roots: Vec<PathBuf>,
     stop_gate: tokio::sync::Mutex<()>,
     stop_result: Mutex<Option<RawStdioStopResult>>,
     stop_completion:
@@ -148,16 +149,6 @@ impl StreamDelivery {
                 Ok(())
             }
             result = callback => result.map_err(MobileLinuxError::from),
-        }
-    }
-}
-
-struct SnapshotCleanup(Option<PathBuf>);
-
-impl Drop for SnapshotCleanup {
-    fn drop(&mut self) {
-        if let Some(root) = &self.0 {
-            let _ = fs::remove_dir_all(root);
         }
     }
 }
@@ -229,8 +220,13 @@ struct RuntimeState {
     next_id: AtomicU64,
     next_sequence: AtomicU64,
     booted: AtomicBool,
+    lifecycle: Mutex<ExecutionLifecycle>,
+    rootfs_work: Arc<tokio::sync::Semaphore>,
+    snapshot_cleanups: SnapshotCleanups,
     #[cfg(test)]
     receipt_start_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    #[cfg(test)]
+    snapshot_start_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
 }
 
 #[derive(Clone)]
@@ -264,8 +260,13 @@ impl AndroidProotRuntime {
                 next_id: AtomicU64::new(1),
                 next_sequence: AtomicU64::new(1),
                 booted: AtomicBool::new(false),
+                lifecycle: Mutex::new(ExecutionLifecycle::default()),
+                rootfs_work: Arc::new(tokio::sync::Semaphore::new(1)),
+                snapshot_cleanups: SnapshotCleanups::default(),
                 #[cfg(test)]
                 receipt_start_barrier: Mutex::new(None),
+                #[cfg(test)]
+                snapshot_start_barrier: Mutex::new(None),
             }),
         }
     }

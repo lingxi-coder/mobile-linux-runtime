@@ -5,9 +5,8 @@ use mobile_linux_core::{RootfsManifest, RootfsStore, RootfsStoreError};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::Ordering;
 
-use super::AndroidProotRuntime;
+use super::{AndroidProotRuntime, ExecutionAdmission};
 
 impl AndroidProotRuntime {
     pub(super) fn proot_binary(&self) -> Result<PathBuf, MobileLinuxError> {
@@ -90,6 +89,45 @@ impl AndroidProotRuntime {
 }
 
 impl AndroidProotRuntime {
+    pub(super) async fn rootfs_work<T, F>(
+        &self,
+        operation: &'static str,
+        work: F,
+    ) -> Result<T, MobileLinuxError>
+    where
+        T: Send + 'static,
+        F: FnOnce(Self) -> Result<T, MobileLinuxError> + Send + 'static,
+    {
+        // Bound both running and queued blocking jobs. The closure retains the
+        // permit and runtime through settlement if its async caller disappears.
+        let permit = self
+            .state
+            .rootfs_work
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| MobileLinuxError::Io("rootfs work admission closed".into()))?;
+        let runtime = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            work(runtime)
+        })
+        .await
+        .map_err(|error| MobileLinuxError::Io(format!("join {operation}: {error}")))?
+    }
+
+    pub(super) async fn prepare_execution_async(
+        &self,
+    ) -> Result<ExecutionAdmission, MobileLinuxError> {
+        let admission = self.execution_admission()?;
+        admission
+            .rootfs_work("rootfs execution preparation", |runtime| {
+                runtime.prepare_execution()
+            })
+            .await?;
+        Ok(admission)
+    }
+
     pub(super) fn prepare_execution(&self) -> Result<(), MobileLinuxError> {
         self.state
             .config
@@ -129,7 +167,6 @@ impl AndroidProotRuntime {
             .map_err(|error| MobileLinuxError::Io(format!("create persistent home: {error}")))?;
         fs::create_dir_all(self.state.config.managed_root.join("tmp"))
             .map_err(|error| MobileLinuxError::Io(format!("create PRoot tmp: {error}")))?;
-        self.state.booted.store(true, Ordering::Release);
         Ok(())
     }
 }
