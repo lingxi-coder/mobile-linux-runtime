@@ -793,6 +793,26 @@
       ]
     },
     {
+      "name": "getrandom",
+      "version": "0.2.17",
+      "source": "registry+https://github.com/rust-lang/crates.io-index",
+      "checksum": "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0",
+      "license": "MIT OR Apache-2.0",
+      "override": false,
+      "files": [
+        {
+          "path": "docs/licenses/rust/files/getrandom-0.2.17-0-LICENSE-APACHE",
+          "sha256": "aaff376532ea30a0cd5330b9502ad4a4c8bf769c539c87ffe78819d188a18ebf",
+          "source_filename": "LICENSE-APACHE"
+        },
+        {
+          "path": "docs/licenses/rust/files/getrandom-0.2.17-1-LICENSE-MIT",
+          "sha256": "42fa16951ce7f24b5a467a40e5b449a1d41e662f97ca779864f053f39e097737",
+          "source_filename": "LICENSE-MIT"
+        }
+      ]
+    },
+    {
       "name": "glob",
       "version": "0.3.4",
       "source": "registry+https://github.com/rust-lang/crates.io-index",
