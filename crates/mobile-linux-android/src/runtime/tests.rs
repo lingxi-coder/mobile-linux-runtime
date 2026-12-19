@@ -898,7 +898,9 @@ fn cancel_queued_raw_snapshot(shutdown: bool) {
             purpose: MountPurpose::External,
         });
         let snapshot_barrier = Arc::new(tokio::sync::Barrier::new(2));
-        *runtime.state.snapshot_start_barrier.lock().unwrap() = Some(snapshot_barrier.clone());
+        // Queue the copy on the test pool without exhausting the shared stop executor.
+        *runtime.state.snapshot_start_barrier.lock().unwrap() =
+            Some((snapshot_barrier.clone(), tokio::runtime::Handle::current()));
         let caller = tokio::spawn(async move { execution_runtime.open_raw_stdio(request).await });
         // Verification now uses blocking work too. Saturate the pool only after
         // verification and task registration, immediately before snapshot copy.

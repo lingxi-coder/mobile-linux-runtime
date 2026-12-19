@@ -86,14 +86,18 @@ impl AndroidProotRuntime {
         snapshot_cleanup: Arc<SnapshotCleanup>,
         owner_permit: tokio::sync::OwnedSemaphorePermit,
     ) -> Result<RawStdioSessionHandle, MobileLinuxError> {
+        let pool = tokio::runtime::Handle::current();
         #[cfg(test)]
-        {
+        let pool = {
             let barrier = self.state.snapshot_start_barrier.lock().unwrap().clone();
-            if let Some(barrier) = barrier {
+            if let Some((barrier, test_pool)) = barrier {
                 barrier.wait().await;
                 barrier.wait().await;
+                test_pool
+            } else {
+                pool
             }
-        }
+        };
         let snapshot_root_for_copy = snapshot_root.clone();
         let copy_task = task.clone();
         // A running copy retains its own lease if the async startup owner is
@@ -105,7 +109,7 @@ impl AndroidProotRuntime {
         // worker becomes free, so its admission must be revocable separately.
         let copy_phase = Arc::new(AtomicU8::new(0));
         let worker_phase = copy_phase.clone();
-        let mut copy = tokio::task::spawn_blocking(move || {
+        let mut copy = pool.spawn_blocking(move || {
             let _copy_cleanup = copy_cleanup;
             if worker_phase
                 .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)

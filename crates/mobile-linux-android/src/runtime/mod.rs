@@ -226,7 +226,7 @@ struct RuntimeState {
     #[cfg(test)]
     receipt_start_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
     #[cfg(test)]
-    snapshot_start_barrier: Mutex<Option<Arc<tokio::sync::Barrier>>>,
+    snapshot_start_barrier: Mutex<Option<(Arc<tokio::sync::Barrier>, tokio::runtime::Handle)>>,
 }
 
 #[derive(Clone)]
