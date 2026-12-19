@@ -143,8 +143,7 @@ impl RawStdioControl {
             stop_completion: Mutex::new(None),
             _owner_permit: owner_permit,
             disposed: AtomicBool::new(false),
-            // A provisional id remains uncertain until the caller actually
-            // accepts the successful open, even if an owner task is aborted.
+            // A provisional id remains uncertain until native identity and policy are verified.
             uncertain: AtomicBool::new(true),
             unexpected_id: Mutex::new(None),
         }

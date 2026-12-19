@@ -214,7 +214,12 @@ impl IosIshRuntime {
             })
         });
         match result {
-            Ok(handle) => Ok(handle),
+            Ok(handle) => {
+                // A verified open awaiting caller acceptance is still tracked and
+                // revocable, but must not block unrelated concurrent opens.
+                control.uncertain.store(false, Ordering::Release);
+                Ok(handle)
+            }
             Err(error) => match self.close_raw_stdio_owned(&provisional).await {
                 Ok(()) => Err(error),
                 Err(cleanup) => Err(attach_cleanup_error(
@@ -270,6 +275,16 @@ impl IosIshRuntime {
                     "unknown raw stdio session; cleanup is not confirmed".into(),
                 )
             })?;
+        self.close_raw_control(control).await
+    }
+
+    // Keep the exact control captured by shutdown, even if another close
+    // disposes the session between enumeration and executor dispatch.
+    pub(super) async fn close_raw_control(
+        &self,
+        control: Arc<RawStdioControl>,
+    ) -> Result<(), MobileLinuxError> {
+        let handle = &control.handle;
         // Wake a read whose caller stopped polling after delivery; close must
         // be able to take the bytes back before waiting for the read gate.
         control.stop_requested.send_replace(true);

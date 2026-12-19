@@ -514,7 +514,7 @@ fn raw_request(network: NetworkPolicy) -> RawStdioOpenRequest {
     RawStdioOpenRequest {
         command: "/bin/sh".into(),
         args: Vec::new(),
-        cwd: None,
+        cwd: Some("/tmp".into()),
         env: BTreeMap::new(),
         network,
         resource_limits: Default::default(),
@@ -668,6 +668,8 @@ async fn stalled_read_does_not_block_cleanup(typed_stop: bool) {
         Ok(r#"{"ok":true,"stdout_base64":"ZWFybHk=","closed":false}"#.into()),
         Ok(r#"{"ok":true,"stdout_base64":"bGF0ZQ==","closed":true,"exit_code":0}"#.into()),
     ]);
+    // Complete the asynchronous rootfs status refresh before testing the handoff wake.
+    runtime.boot().await.unwrap();
     let flag = Arc::new(WakeFlag(AtomicBool::new(false)));
     let waker = std::task::Waker::from(flag.clone());
     let mut read = Box::pin(runtime.read_raw_stdio(&handle, 64));
@@ -1203,6 +1205,8 @@ async fn shutdown_can_close_a_delivered_but_unaccepted_raw_open() {
     let (runtime, transport) = process_test_runtime(&temp);
     raw_closed_response(&transport);
     transport.raw_close_blocked.store(true, Ordering::Release);
+    // Complete the asynchronous rootfs status refresh before testing the handoff wake.
+    runtime.boot().await.unwrap();
     let flag = Arc::new(WakeFlag(AtomicBool::new(false)));
     let waker = std::task::Waker::from(flag.clone());
     let mut open = Box::pin(runtime.open_raw_stdio(raw_request(NetworkPolicy::Allowed)));
@@ -1268,6 +1272,8 @@ async fn dropped_shutdown_still_revokes_an_unaccepted_raw_open() {
     let (runtime, transport) = process_test_runtime(&temp);
     raw_closed_response(&transport);
     transport.raw_close_blocked.store(true, Ordering::Release);
+    // Complete the asynchronous rootfs status refresh before testing the handoff wake.
+    runtime.boot().await.unwrap();
     let flag = Arc::new(WakeFlag(AtomicBool::new(false)));
     let waker = std::task::Waker::from(flag.clone());
     let mut open = Box::pin(runtime.open_raw_stdio(raw_request(NetworkPolicy::Allowed)));
@@ -2007,7 +2013,9 @@ async fn project_grants_are_seeded_configurable_and_required_before_per_run_use(
         .expect("replace Project mount table");
     assert!(runtime.current_mounts().contains(&grant));
     assert!(!runtime.current_mounts().contains(&second));
-    assert!(runtime.merged_mounts(&[second.clone()]).is_err());
+    assert!(runtime
+        .merged_mounts(std::slice::from_ref(&second))
+        .is_err());
 
     runtime
         .configure_mounts(Vec::new())
@@ -2041,7 +2049,7 @@ async fn failed_project_mount_reconfiguration_hides_uncertain_table_until_repair
         .expect_err("native setup failure must propagate");
     assert!(matches!(error, MobileLinuxError::Unavailable(_)));
     assert!(runtime.current_mounts().is_empty());
-    assert!(runtime.merged_mounts(&[grant.clone()]).is_err());
+    assert!(runtime.merged_mounts(std::slice::from_ref(&grant)).is_err());
     assert!(transport
         .mount_apply_calls
         .lock()

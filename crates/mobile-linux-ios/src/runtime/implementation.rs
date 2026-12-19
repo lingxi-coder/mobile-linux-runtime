@@ -120,7 +120,7 @@ impl MobileLinuxRuntime for IosIshRuntime {
                 let runtime = self.clone();
                 let id = session.id.clone();
                 let owner = executor.spawn(async move {
-                    let result = runtime.close_raw_stdio_owned(&session).await;
+                    let result = runtime.close_raw_control(control).await;
                     if let Err(error) = &result {
                         runtime.report_raw_cleanup_failure(&session.id, error);
                     }
@@ -420,7 +420,12 @@ impl MobileLinuxRuntime for IosIshRuntime {
             let delivered = reply.send(result).is_ok();
             // A sent oneshot is not acceptance. Do not let a caller that
             // stops polling hold the lifecycle lock and block shutdown. The
-            // provisional session remains marked uncertain until acceptance.
+            // verified session stays tracked until acceptance or disposal.
+            if !delivered {
+                if let Some(handle) = &handle {
+                    runtime.mark_raw_stdio_uncertain(&handle.id);
+                }
+            }
             drop(_lifecycle);
             if !delivered {
                 if let Some(error) = startup_error {
