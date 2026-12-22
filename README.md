@@ -12,7 +12,7 @@ application's preferences or protocol.
 | iOS arm64 device | iSH arm64 | iOS 18.0 | Swift package / XCFrameworks or Rust source with native support |
 | iOS arm64 / x86_64 simulator | Unavailable backend | iOS 18.0 | Link and API integration checks; no guest execution |
 
-Rust source builds use **Rust 1.94.0**. Optional Android legacy host-shell helpers
+Rust source builds use **Rust 1.95.0**. Optional Android legacy host-shell helpers
 retain their API 29 requirement; the PRoot SDK runtime minimum is API 26.
 
 Start with [SDK integration](docs/SDK-INTEGRATION.md) for prerequisites, build

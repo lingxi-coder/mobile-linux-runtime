@@ -48,7 +48,7 @@ jobs:
           elif os.environ['GITHUB_EVENT_NAME']!='workflow_dispatch':
               raise SystemExit('unsupported event; no implicit latest-artifact fallback')
           PYTHON
-      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: dtolnay/rust-toolchain@1.95.0
         with:
           targets: aarch64-linux-android,x86_64-linux-android
       - uses: actions/setup-java@v4

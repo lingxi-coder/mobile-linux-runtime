@@ -42,7 +42,7 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/../sdk-target
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: dtolnay/rust-toolchain@1.95.0
       - name: Complete resolved SDK dependency graph
         run: python3 scripts/checks/check_dependencies.py --resolved
       - name: Core behavior and real PTY lifecycle
@@ -62,7 +62,7 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/../sdk-ffi-target
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: dtolnay/rust-toolchain@1.95.0
       - name: SDK FFI without any product host
         run: cargo test --locked -p mobile-linux-ffi ${{ matrix.features }} --no-fail-fast
 
@@ -81,7 +81,7 @@ jobs:
       CARGO_TARGET_DIR: ${{ github.workspace }}/../sdk-android-target
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: dtolnay/rust-toolchain@1.95.0
         with:
           targets: ${{ matrix.target }}
       - uses: actions/setup-java@v4
@@ -128,7 +128,7 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           xcrun clang --version
-      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: dtolnay/rust-toolchain@1.95.0
         with:
           targets: ${{ matrix.target }}
       - name: Build standalone SDK slice
@@ -148,7 +148,7 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-version
           xcrun clang --version
-      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: dtolnay/rust-toolchain@1.95.0
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
       - name: Snapshot immutable source
@@ -220,7 +220,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: dtolnay/rust-toolchain@1.95.0
         with:
           components: rustfmt
       - name: Rust formatting contract

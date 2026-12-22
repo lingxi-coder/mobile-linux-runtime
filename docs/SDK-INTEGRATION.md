@@ -21,7 +21,7 @@ crate name `platform-pty` denotes the SDK-owned shared PTY implementation.
 
 ## Prerequisites and source checks
 
-Use Rust **1.94.0** from `rust-toolchain.toml` and Python **3.12 or newer**. Android
+Use Rust **1.95.0** from `rust-toolchain.toml` and Python **3.12 or newer**. Android
 builds use the Gradle wrapper, JDK 21, Android SDK platform 37, NDK
 `27.2.12479018`, and `cargo-ndk` 4.1.2. Their application minimum is **API 26**.
 iOS builds require macOS, Xcode with the iOS SDK, Meson and Ninja; the deployment
