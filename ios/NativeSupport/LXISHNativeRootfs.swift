@@ -61,7 +61,7 @@ struct LXISHRootfsStatus: Codable {
 /// the FFI of the default LingXi-profile guest paths and workspace format.
 /// Seven Swift sites used to restate these as independent string literals.
 /// The two twins are byte-pinned against each other:
-/// `guest_paths::tests::atlas_atoms_are_pinned` (Rust) and
+/// `branded_workspace_container_uses_config_identity_and_rejects_old_root` (Rust) and
 /// `testGuestPathAtlasMatchesRustTwin` (Swift) assert the SAME literals, so
 /// drift on either side fails one of the pins.
 public enum LXISHGuestPaths {
@@ -74,14 +74,14 @@ public enum LXISHGuestPaths {
     /// Scratch areas writable inside the guest.
     public static let scratch = ["/tmp", "/var/tmp"]
     /// Parent of every workspace mount for the default LingXi profile.
-    public static let workspaceRoot = "/home/lingxi/.lingxi"
+    public static let workspaceRoot = workspaceRoot(linuxUser: user, configDirName: ".lingxi")
     /// The default LingXi workspace format.
     public static func workspace(_ stableWorkspaceId: String) -> String {
         "\(workspaceRoot)/\(stableWorkspaceId)"
     }
     public static func home(linuxUser: String) -> String { "/home/\(linuxUser)" }
     public static func workspaceRoot(linuxUser: String, configDirName: String) -> String {
-        "\(home(linuxUser: linuxUser))/\(configDirName)"
+        "\(home(linuxUser: linuxUser))/\(configDirName)-workspaces"
     }
     public static func workspace(linuxUser: String, configDirName: String, stableWorkspaceId: String) -> String {
         "\(workspaceRoot(linuxUser: linuxUser, configDirName: configDirName))/\(stableWorkspaceId)"

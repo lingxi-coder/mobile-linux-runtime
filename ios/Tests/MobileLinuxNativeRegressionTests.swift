@@ -443,7 +443,7 @@ final class MobileLinuxNativeRegressionTests: XCTestCase {
         XCTAssertEqual(environment["SSL_CERT_FILE"], "/etc/ssl/cert.pem")
         XCTAssertEqual(environment["GIT_CONFIG_COUNT"], "1")
         XCTAssertEqual(environment["GIT_CONFIG_KEY_0"], "safe.directory")
-        XCTAssertEqual(environment["GIT_CONFIG_VALUE_0"], "/home/lingxi/.lingxi/12345678-1234-4abc-8def-1234567890ab")
+        XCTAssertEqual(environment["GIT_CONFIG_VALUE_0"], "/home/lingxi/.lingxi-workspaces/12345678-1234-4abc-8def-1234567890ab")
         XCTAssertNil(environment["GIT_CONFIG_KEY_1"])
     }
 
@@ -461,7 +461,7 @@ final class MobileLinuxNativeRegressionTests: XCTestCase {
 
         XCTAssertEqual(environment["GIT_CONFIG_COUNT"], "1")
         XCTAssertEqual(environment["GIT_CONFIG_KEY_0"], "safe.directory")
-        XCTAssertEqual(environment["GIT_CONFIG_VALUE_0"], "/home/lingxi/.lingxi/12345678-1234-4abc-8def-1234567890ab")
+        XCTAssertEqual(environment["GIT_CONFIG_VALUE_0"], "/home/lingxi/.lingxi-workspaces/12345678-1234-4abc-8def-1234567890ab")
     }
 
     func testSecondBrandProfileControlsNativeGuestPathsEnvironmentAndMounts() throws {
@@ -482,23 +482,23 @@ final class MobileLinuxNativeRegressionTests: XCTestCase {
         try config.validateBrandProfile()
         XCTAssertEqual(config.guestHome, "/home/atlas_guest")
         XCTAssertEqual(config.guestConfigHome, "/home/atlas_guest/.atlas")
-        XCTAssertEqual(config.workspaceRoot, "/home/atlas_guest/.atlas")
-        XCTAssertEqual(config.guestWorkspace, "/home/atlas_guest/.atlas/projects")
+        XCTAssertEqual(config.workspaceRoot, "/home/atlas_guest/.atlas-workspaces")
+        XCTAssertEqual(config.guestWorkspace, "/home/atlas_guest/.atlas-workspaces/projects")
         XCTAssertEqual(config.persistentHomeURL.path, config.managedRoot + "/persistent/atlas_guest")
         var alternateConfig = config
         alternateConfig.configDirName = ".custom"
-        XCTAssertEqual(alternateConfig.workspaceRoot, "/home/atlas_guest/.custom")
-        XCTAssertEqual(alternateConfig.guestWorkspace, "/home/atlas_guest/.custom/projects")
+        XCTAssertEqual(alternateConfig.workspaceRoot, "/home/atlas_guest/.custom-workspaces")
+        XCTAssertEqual(alternateConfig.guestWorkspace, "/home/atlas_guest/.custom-workspaces/projects")
 
         let environment = LXISHGuestEnvironment.merged(
             requestEnvironment: [:],
-            cwd: "/home/atlas_guest/.atlas/chat",
+            cwd: "/home/atlas_guest/.atlas-workspaces/chat",
             config: config
         )
         XCTAssertEqual(environment["HOME"], "/home/atlas_guest")
         XCTAssertEqual(environment["USER"], "atlas_guest")
-        XCTAssertEqual(environment["PWD"], "/home/atlas_guest/.atlas/chat")
-        XCTAssertEqual(environment["GIT_CONFIG_VALUE_0"], "/home/atlas_guest/.atlas/projects")
+        XCTAssertEqual(environment["PWD"], "/home/atlas_guest/.atlas-workspaces/chat")
+        XCTAssertEqual(environment["GIT_CONFIG_VALUE_0"], "/home/atlas_guest/.atlas-workspaces/projects")
 
         let mounts = LXISHRuntimeMountPlanner.effectiveMounts(
             requestedMounts: [],
@@ -507,7 +507,7 @@ final class MobileLinuxNativeRegressionTests: XCTestCase {
         XCTAssertEqual(mounts.map(\.guestPath), [
             "/home/atlas_guest",
             "/root",
-            "/home/atlas_guest/.atlas/projects"
+            "/home/atlas_guest/.atlas-workspaces/projects"
         ])
         XCTAssertEqual(mounts[0].hostPath, config.persistentHomeURL.path)
     }
@@ -590,7 +590,7 @@ final class MobileLinuxNativeRegressionTests: XCTestCase {
                 ),
                 LXISHMountSpec(
                     hostPath: temporaryRoot.appendingPathComponent("workspace-subdir", isDirectory: true).path,
-                    guestPath: "/home/lingxi/.lingxi/12345678-1234-4abc-8def-1234567890ab/src",
+                    guestPath: "/home/lingxi/.lingxi-workspaces/12345678-1234-4abc-8def-1234567890ab/src",
                     readOnly: false,
                     purpose: "external"
                 ),
@@ -601,8 +601,8 @@ final class MobileLinuxNativeRegressionTests: XCTestCase {
         XCTAssertEqual(mounts.map(\.guestPath), [
             "/home/lingxi",
             "/root",
-            "/home/lingxi/.lingxi/12345678-1234-4abc-8def-1234567890ab",
-            "/home/lingxi/.lingxi/12345678-1234-4abc-8def-1234567890ab/src",
+            "/home/lingxi/.lingxi-workspaces/12345678-1234-4abc-8def-1234567890ab",
+            "/home/lingxi/.lingxi-workspaces/12345678-1234-4abc-8def-1234567890ab/src",
         ])
         XCTAssertEqual(mounts[0].hostPath, config.persistentHomeURL.path)
         XCTAssertEqual(
@@ -812,7 +812,7 @@ final class MobileLinuxNativeRegressionTests: XCTestCase {
             LXISHMountSpec(hostPath: "/host/home", guestPath: "/root", readOnly: false, purpose: "home"),
             LXISHMountSpec(
                 hostPath: "/host/workspace",
-                guestPath: "/home/lingxi/.lingxi/12345678-1234-4abc-8def-1234567890ab",
+                guestPath: "/home/lingxi/.lingxi-workspaces/12345678-1234-4abc-8def-1234567890ab",
                 readOnly: false,
                 purpose: "workspace"
             ),
@@ -840,14 +840,14 @@ final class MobileLinuxNativeRegressionTests: XCTestCase {
         XCTAssertEqual(result, "ok")
         XCTAssertEqual(runtimeMounts.map(\.guestPath), [
             "/root",
-            "/home/lingxi/.lingxi/12345678-1234-4abc-8def-1234567890ab",
+            "/home/lingxi/.lingxi-workspaces/12345678-1234-4abc-8def-1234567890ab",
         ])
         XCTAssertEqual(applied.count, 2)
         XCTAssertEqual(applied[0].0, ["/var/lingxi/project-mounts/abcd1234/store/project"])
         XCTAssertFalse(applied[0].1)
         XCTAssertEqual(applied[1].0, [
             "/root",
-            "/home/lingxi/.lingxi/12345678-1234-4abc-8def-1234567890ab",
+            "/home/lingxi/.lingxi-workspaces/12345678-1234-4abc-8def-1234567890ab",
         ])
         XCTAssertTrue(applied[1].1)
     }
@@ -857,7 +857,7 @@ final class MobileLinuxNativeRegressionTests: XCTestCase {
             LXISHMountSpec(hostPath: "/host/home", guestPath: "/root", readOnly: false, purpose: "home"),
             LXISHMountSpec(
                 hostPath: "/host/workspace",
-                guestPath: "/home/lingxi/.lingxi/12345678-1234-4abc-8def-1234567890ab",
+                guestPath: "/home/lingxi/.lingxi-workspaces/12345678-1234-4abc-8def-1234567890ab",
                 readOnly: false,
                 purpose: "workspace"
             ),
@@ -888,14 +888,14 @@ final class MobileLinuxNativeRegressionTests: XCTestCase {
 
         XCTAssertEqual(runtimeMounts.map(\.guestPath), [
             "/root",
-            "/home/lingxi/.lingxi/12345678-1234-4abc-8def-1234567890ab",
+            "/home/lingxi/.lingxi-workspaces/12345678-1234-4abc-8def-1234567890ab",
         ])
         XCTAssertEqual(applied.count, 2)
         XCTAssertEqual(applied[0].0, ["/var/lingxi/project-mounts/abcd1234/store/project"])
         XCTAssertFalse(applied[0].1)
         XCTAssertEqual(applied[1].0, [
             "/root",
-            "/home/lingxi/.lingxi/12345678-1234-4abc-8def-1234567890ab",
+            "/home/lingxi/.lingxi-workspaces/12345678-1234-4abc-8def-1234567890ab",
         ])
         XCTAssertTrue(applied[1].1)
     }
@@ -1206,12 +1206,11 @@ final class MobileLinuxNativeRegressionTests: XCTestCase {
         )
     }
 
-    /// The Swift half of the cross-language pin on the guest-path atlas.
-    /// `LXISHGuestPaths` twins Rust's `traits::mobile_linux::guest_paths`;
-    /// the Rust side pins the SAME literals in
-    /// `guest_paths::tests::atlas_atoms_are_pinned`. If either twin drifts,
-    /// exactly one of the two pins goes red and names the divergence.
-
+    /// Match Rust's branded_workspace_container_uses_config_identity_and_rejects_old_root.
+    func testGuestPathAtlasMatchesRustTwin() {
+        XCTAssertEqual(LXISHGuestPaths.workspaceRoot, "/home/lingxi/.lingxi-workspaces")
+        XCTAssertEqual(LXISHGuestPaths.workspace("projects"), "/home/lingxi/.lingxi-workspaces/projects")
+    }
 
     func testGuestMountPointRefusesPathsThatWouldEscapeTheDataTree() throws {
         let dataRoot = URL(fileURLWithPath: "/managed/alpine-rootfs/data", isDirectory: true)
