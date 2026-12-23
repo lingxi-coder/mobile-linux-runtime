@@ -44,17 +44,23 @@ pub fn is_persistent_user_workspace(
         return false;
     }
     let container = guest_paths::workspace_root_for_profile(profile);
-    if !["chat", "code", "projects", "scheduled", "cron", "app-agents"]
-        .iter()
-        .any(|name| {
-            let prefix = format!("{container}/{name}");
-            mount.guest_path == prefix
-                || mount
-                    .guest_path
-                    .strip_prefix(&prefix)
-                    .is_some_and(|rest| rest.starts_with('/'))
-        })
-    {
+    if ![
+        "chat",
+        "code",
+        "projects",
+        "scheduled",
+        "cron",
+        "app-agents",
+    ]
+    .iter()
+    .any(|name| {
+        let prefix = format!("{container}/{name}");
+        mount.guest_path == prefix
+            || mount
+                .guest_path
+                .strip_prefix(&prefix)
+                .is_some_and(|rest| rest.starts_with('/'))
+    }) {
         return false;
     }
     let Some(expected) =
