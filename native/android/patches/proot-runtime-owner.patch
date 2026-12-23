@@ -143,3 +143,28 @@
  	{ PR_creat,		0 },
  	{ PR_execve,		FILTER_SYSEXIT },
  	{ PR_execveat,		FILTER_SYSEXIT },
+--- a/src/tracee/seccomp.c
++++ b/src/tracee/seccomp.c
+@@ -142,2 +142,20 @@
+-	switch (sysnum) {
+-	case PR_open:
++	switch (sysnum) {
++#if defined(ARCH_X86_64)
++	case PR_fork:
++		/* Android's 64-bit app ABI uses clone for fork. Alpine x86_64
++		 * musl still calls fork directly. Request a plain, traced child
++		 * with its own address space, files and signal handlers. */
++		if (get_abi(tracee) != ABI_DEFAULT) {
++			set_result_after_seccomp(tracee, -ENOSYS);
++			break;
++		}
++		set_sysnum(tracee, PR_clone);
++		poke_reg(tracee, SYSARG_1, SIGCHLD);
++		poke_reg(tracee, SYSARG_2, 0);
++		poke_reg(tracee, SYSARG_3, 0);
++		poke_reg(tracee, SYSARG_4, 0);
++		poke_reg(tracee, SYSARG_5, 0);
++		restart_syscall_after_seccomp(tracee);
++		break;
++#endif
++	case PR_open:

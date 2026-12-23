@@ -125,6 +125,21 @@ class RealRuntimeSmokeTest {
         try {
             assertEquals(MobileLinuxRootfsStateFfi.READY, runtime.handle.repairRootfs().state)
             assertEquals(MobileLinuxRootfsStateFfi.READY, runtime.boot().state)
+            // Standalone executables can work even when a nested guest fork fails.
+            // Verify the guest user in the child and reap its exact exit status.
+            val fork = runtime.execute(command("""
+                import os
+                parent = os.getpid()
+                pid = os.fork()
+                if pid == 0:
+                    os._exit(37 if os.getppid() == parent and os.getuid() == 1000 else 1)
+                child, status = os.waitpid(pid, 0)
+                assert child == pid and os.getpid() == parent and os.waitstatus_to_exitcode(status) == 37
+                print("GUEST_FORK_OK")
+            """.trimIndent(), python = true))
+            assertEquals(fork.stderr, 0, fork.exitCode)
+            assertEquals("GUEST_FORK_OK", fork.stdout.trim())
+            passed("nested-guest-fork-and-wait")
             val user = runtime.execute(command("""
                 id -un; id -u; id -g; printf '%s\n' "${'$'}HOME" "${'$'}USER"; pwd
                 sudo -n id -u

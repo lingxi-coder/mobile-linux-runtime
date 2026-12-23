@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       rootfs_run_id:
-        description: Successful rootfs-build run in this repository
+        description: Successful rootfs-build run ID or release for the pinned SDK archive
         type: string
         required: true
       rootfs_sha256:
@@ -36,17 +36,22 @@ jobs:
         run: |
           python3 - <<'PYTHON'
           import json,os,pathlib,re
-          if os.environ['GITHUB_EVENT_NAME']=='pull_request':
-              receipt=json.loads(pathlib.Path('docs/mobile-linux/releases/3.24.2/x86_64/producer-run.json').read_text())
-              if receipt['schema_version']!=1 or receipt['repository']!=os.environ['GITHUB_REPOSITORY'] or receipt['architecture']!='x86_64':
-                  raise SystemExit('committed rootfs producer identity is invalid')
-              values={'ROOTFS_RUN_ID':str(receipt['run_id']),'ROOTFS_SHA256':receipt['archive_sha256'],'ROOTFS_PRODUCER_REVISION':receipt['producer_revision']}
-              if not re.fullmatch(r'[0-9]+',values['ROOTFS_RUN_ID']) or not re.fullmatch(r'[0-9a-f]{64}',values['ROOTFS_SHA256']) or not re.fullmatch(r'[0-9a-f]{40}',values['ROOTFS_PRODUCER_REVISION']):
-                  raise SystemExit('committed rootfs producer identity has malformed values')
+          event=os.environ['GITHUB_EVENT_NAME']
+          if event not in ('pull_request', 'workflow_dispatch'):
+              raise SystemExit('unsupported event')
+          if event == 'pull_request' or os.environ['ROOTFS_RUN_ID']=='release':
+              version=json.loads(pathlib.Path('docs/toolchains/runtime-pins.json').read_text())['rootfs_version']
+              if not re.fullmatch(r'[0-9A-Za-z.-]+',version): raise SystemExit('invalid rootfs version')
+              evidence=pathlib.Path('docs/mobile-linux/releases')/version/'x86_64'
+              producer=json.loads((evidence/'producer-inputs.json').read_text())
+              digest=json.loads((evidence/'rootfs-manifest.json').read_text())['archive']['sha256']
+              if (producer['architecture']!='x86_64' or producer['rootfs_version']!=version or
+                  producer['archive_sha256']!=digest or not re.fullmatch(r'[0-9a-f]{64}',digest)):
+                  raise SystemExit('inconsistent committed x86_64 release evidence')
+              if event=='workflow_dispatch' and os.environ['ROOTFS_SHA256']!=digest:
+                  raise SystemExit('requested release does not match committed digest')
               with open(os.environ['GITHUB_ENV'],'a') as env:
-                  for key,value in values.items():env.write(key+'='+value+'\n')
-          elif os.environ['GITHUB_EVENT_NAME']!='workflow_dispatch':
-              raise SystemExit('unsupported event; no implicit latest-artifact fallback')
+                  print('ROOTFS_VERSION='+version, 'ROOTFS_SHA256='+digest, sep='\n', file=env)
           PYTHON
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
@@ -64,7 +69,17 @@ jobs:
           sdkmanager --install "ndk;27.2.12479018" "cmake;3.22.1"
           echo "ANDROID_NDK_HOME=${ANDROID_SDK_ROOT}/ndk/27.2.12479018" >> "$GITHUB_ENV"
           cargo install cargo-ndk --locked --version '=4.1.2'
+      - name: Fetch pinned release with committed evidence
+        if: env.ROOTFS_VERSION != ''
+        run: |
+          set -euo pipefail
+          asset="mobile-linux-rootfs-android-x86_64-v${ROOTFS_VERSION}.tar.gz"
+          dest="$RUNNER_TEMP/rootfs-download"
+          mkdir -p "$dest"
+          gh release download v0.1.0-rc.3 --repo lingxi-coder/mobile-linux-runtime --pattern "$asset" --output "$dest/rootfs.tar.gz"
+          cp -R "docs/mobile-linux/releases/$ROOTFS_VERSION/x86_64" "$dest/evidence"
       - name: Download the explicitly identified successful rootfs candidate
+        if: env.ROOTFS_VERSION == ''
         run: |
           [[ "$ROOTFS_RUN_ID" =~ ^[0-9]+$ ]]
           [[ "$ROOTFS_SHA256" =~ ^[0-9a-f]{64}$ ]]
@@ -90,8 +105,13 @@ jobs:
           if digest!=os.environ['ROOTFS_SHA256'] or data['archive']['sha256']!=digest or data['abi']!='x86_64' or data['platform']!='android':
               raise SystemExit('candidate identity, ABI or archive SHA256 mismatch')
           output=temp/'x86_64-release';output.mkdir();shutil.copy2(archive,output/'rootfs.tar.gz');shutil.copytree(manifest.parent,output/'evidence')
-          run=json.loads((temp/'rootfs-run.json').read_text())
-          (temp/'smoke-report/rootfs-input.json').write_text(json.dumps({'rootfs_run_id':run['id'],'rootfs_producer_revision':run['head_sha'],'archive_sha256':digest,'sdk_source_revision':os.environ['GITHUB_SHA']},indent=2)+'\n')
+          if os.environ.get('ROOTFS_VERSION'):
+              identity={'release':'v0.1.0-rc.3','rootfs_version':os.environ['ROOTFS_VERSION']}
+          else:
+              run=json.loads((temp/'rootfs-run.json').read_text())
+              identity={'rootfs_run_id':run['id'],'rootfs_producer_revision':run['head_sha']}
+          identity.update(archive_sha256=digest,sdk_source_revision=os.environ['GITHUB_SHA'])
+          (temp/'smoke-report/rootfs-input.json').write_text(json.dumps(identity,indent=2)+'\n')
           PY
           bash scripts/rootfs/check-rootfs-manifest.sh "$RUNNER_TEMP/x86_64-release/evidence/rootfs-manifest.json"
           python3 scripts/rootfs/verify-evidence.py --evidence-dir "$RUNNER_TEMP/x86_64-release/evidence" --archive "$RUNNER_TEMP/x86_64-release/rootfs.tar.gz"
