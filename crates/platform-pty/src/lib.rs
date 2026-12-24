@@ -10,6 +10,8 @@ mod private_file;
 mod process;
 pub mod process_group;
 mod pty;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod session_cleanup;
 #[cfg(unix)]
 mod unix_command;
 #[cfg(windows)]

@@ -266,6 +266,29 @@ impl ProcessHandle {
         }
     }
 
+    /// Close input and terminate the PTY session, including separate job
+    /// groups. This inspects the native process table. Call on a blocking
+    /// worker when used from an asynchronous task.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    pub fn terminate_session(&self) -> io::Result<()> {
+        let Some(sid) = self.process_group_id else {
+            self.terminate();
+            return Ok(());
+        };
+        self.close_stdin();
+        // Own the one-shot terminator even when a recycled leader is detected:
+        // Drop must not later signal the stale numeric pid or group.
+        let terminator = self
+            .terminator
+            .lock()
+            .map_err(|_| io::Error::other("failed to lock PTY terminator"))?
+            .take();
+        if terminator.is_some() {
+            crate::session_cleanup::terminate(sid, self.has_exited())?;
+        }
+        Ok(())
+    }
+
     /// Terminate the complete child process tree and close its input.
     ///
     /// Output and wait tasks are deliberately not aborted: callers may keep
