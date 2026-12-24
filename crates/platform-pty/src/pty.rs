@@ -334,7 +334,27 @@ pub async fn spawn_process(
         anyhow::bail!("inherited PTY file descriptors are only supported on Unix");
     }
 
-    spawn_process_portable(program, args, cwd, env, arg0, size).await
+    spawn_process_portable(program, args, cwd, env, arg0, size, false).await
+}
+
+/// Spawn a desktop PTY with an owned session. The leader remains waitable
+/// while background jobs survive shell exit, until the last handle closes.
+/// No inherited file descriptors are supported for a managed terminal.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[allow(clippy::implicit_hasher, clippy::too_many_arguments)]
+pub async fn spawn_session_pty_process(
+    program: &str,
+    args: &[String],
+    cwd: &Path,
+    env: &HashMap<String, String>,
+    arg0: &Option<String>,
+    size: TerminalSize,
+    inherited_fds: &[i32],
+) -> Result<SpawnedProcess> {
+    if !inherited_fds.is_empty() || program.is_empty() || !cwd.is_dir() {
+        anyhow::bail!("invalid managed PTY program, directory or inherited descriptors");
+    }
+    spawn_process_portable(program, args, cwd, env, arg0, size, true).await
 }
 
 fn platform_native_pty_system() -> Box<dyn portable_pty::PtySystem + Send> {
@@ -433,6 +453,7 @@ async fn spawn_process_portable(
     env: &HashMap<String, String>,
     arg0: &Option<String>,
     size: TerminalSize,
+    _own_session: bool,
 ) -> Result<SpawnedProcess> {
     let pty_system = platform_native_pty_system();
     let pair = pty_system.openpty(portable_pty::PtySize::try_from(size)?)?;
@@ -455,6 +476,14 @@ async fn spawn_process_portable(
     let process_id = child.process_id();
     #[cfg(unix)]
     let process_group_id = process_id;
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let managed = if _own_session {
+        Some(Arc::new(crate::session_cleanup::Session::new(
+            process_id.context("managed PTY has no session leader")?,
+        )))
+    } else {
+        None
+    };
     let killer = child.clone_killer();
 
     let io = (|| {
@@ -476,17 +505,37 @@ async fn spawn_process_portable(
     let wait_exit_status = Arc::clone(&exit_status);
     let exit_code = Arc::new(StdMutex::new(None));
     let wait_exit_code = Arc::clone(&exit_code);
+    let terminator: Box<dyn ChildTerminator> = Box::new(PtyChildTerminator {
+        killer,
+        #[cfg(unix)]
+        process_group_id,
+    });
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let terminator: Box<dyn ChildTerminator> = match &managed {
+        Some(session) => Box::new(session.clone()),
+        None => terminator,
+    };
     tokio::task::spawn_blocking(move || {
-        let code = child
-            .wait()
-            .map(|status| i32::try_from(status.exit_code()).unwrap_or(-1))
-            .unwrap_or(-1);
-        publish_exit(
-            code,
-            &wait_exit_status,
-            &wait_exit_code,
-            &exit_watch_tx,
-            exit_tx,
+        let publish = |code| {
+            publish_exit(
+                code,
+                &wait_exit_status,
+                &wait_exit_code,
+                &exit_watch_tx,
+                exit_tx,
+            )
+        };
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        if let Some(session) = managed {
+            publish(session.wait(child));
+            session.reap_when_idle();
+            return;
+        }
+        publish(
+            child
+                .wait()
+                .map(|status| i32::try_from(status.exit_code()).unwrap_or(-1))
+                .unwrap_or(-1),
         );
     });
 
@@ -500,11 +549,7 @@ async fn spawn_process_portable(
     };
     let session = ProcessHandle::new(
         writer_tx,
-        Box::new(PtyChildTerminator {
-            killer,
-            #[cfg(unix)]
-            process_group_id,
-        }),
+        terminator,
         writer_handle,
         exit_status,
         exit_code,

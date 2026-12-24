@@ -39,6 +39,14 @@ pub(crate) trait ChildTerminator: Send + Sync {
     fn signal(&mut self, signal: ProcessSignal) -> io::Result<()>;
 
     fn kill(&mut self) -> io::Result<()>;
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    fn terminate_session(&mut self) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "PTY was not created with session ownership",
+        ))
+    }
 }
 
 /// Terminal dimensions in character cells.
@@ -260,31 +268,27 @@ impl ProcessHandle {
     /// Force termination while leaving output/wait tasks alive to drain EOF.
     pub fn request_terminate(&self) {
         if let Ok(mut terminator) = self.terminator.lock() {
-            if let Some(mut terminator) = terminator.take() {
-                let _ = terminator.kill();
+            if let Some(owner) = terminator.as_mut() {
+                if owner.kill().is_ok() {
+                    terminator.take();
+                }
             }
         }
     }
 
-    /// Close input and terminate the PTY session, including separate job
-    /// groups. This inspects the native process table. Call on a blocking
-    /// worker when used from an asynchronous task.
+    /// Terminate a session created with [`crate::spawn_session_pty_process`].
+    /// Serialize requests with signal and drop, retaining ownership on failure
+    /// so callers can retry. Call on a blocking worker from async code.
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     pub fn terminate_session(&self) -> io::Result<()> {
-        let Some(sid) = self.process_group_id else {
-            self.terminate();
-            return Ok(());
-        };
         self.close_stdin();
-        // Own the one-shot terminator even when a recycled leader is detected:
-        // Drop must not later signal the stale numeric pid or group.
-        let terminator = self
+        let mut slot = self
             .terminator
             .lock()
-            .map_err(|_| io::Error::other("failed to lock PTY terminator"))?
-            .take();
-        if terminator.is_some() {
-            crate::session_cleanup::terminate(sid, self.has_exited())?;
+            .map_err(|_| io::Error::other("failed to lock PTY terminator"))?;
+        if let Some(owner) = slot.as_mut() {
+            owner.terminate_session()?;
+            slot.take();
         }
         Ok(())
     }

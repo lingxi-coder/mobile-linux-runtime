@@ -35,6 +35,8 @@ pub use process::SpawnedProcess;
 pub use process::TerminalSize;
 pub use pty::conpty_supported;
 pub use pty::spawn_process as spawn_pty_process;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub use pty::spawn_session_pty_process;
 #[cfg(unix)]
 pub use unix_command::command_current_dir_from_open_directory;
 #[cfg(windows)]
