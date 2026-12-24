@@ -44,6 +44,12 @@ use crate::process::SpawnedProcess;
 use crate::process::TerminalSize;
 
 const IO_CHANNEL_CAPACITY: usize = 128;
+// portable-pty calls non-reentrant getpwuid both when constructing the
+// builder and when converting it to a command. Concurrent calls can free
+// each other's passwd buffers on musl. Never hold this across async I/O.
+#[cfg(target_os = "linux")]
+static PORTABLE_SPAWN: StdMutex<()> = StdMutex::new(());
+
 const READ_BUFFER_SIZE: usize = 8 * 1024;
 
 #[cfg(all(test, unix))]
@@ -81,9 +87,15 @@ mod setup_cleanup_tests {
                     pixel_height: 0,
                 })
                 .unwrap();
-            let mut command = CommandBuilder::new("/bin/sh");
-            command.args(["-c", "trap '' HUP; sleep 60"]);
-            let child = pair.slave.spawn_command(command).unwrap();
+            let child = {
+                #[cfg(target_os = "linux")]
+                let _guard = PORTABLE_SPAWN
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut command = CommandBuilder::new("/bin/sh");
+                command.args(["-c", "trap '' HUP; sleep 60"]);
+                pair.slave.spawn_command(command).unwrap()
+            };
             let pid = child.process_id().unwrap();
             assert_isolated_group(pid);
             let io = (|| -> Result<()> {
@@ -461,18 +473,23 @@ async fn spawn_process_portable(
     // Match Codex's API contract: when present, arg0 is the executable name
     // supplied to portable-pty. Most callers should pass None.
     let command_name = arg0.as_deref().unwrap_or(program);
-    let mut command = CommandBuilder::new(command_name);
-    command.cwd(cwd);
-    command.env_clear();
-    command.args(args);
-    for (key, value) in env {
-        command.env(key, value);
-    }
+    let child = {
+        #[cfg(target_os = "linux")]
+        let _guard = PORTABLE_SPAWN
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut command = CommandBuilder::new(command_name);
+        command.cwd(cwd);
+        command.env_clear();
+        command.args(args);
+        for (key, value) in env {
+            command.env(key, value);
+        }
 
-    let child = pair
-        .slave
-        .spawn_command(command)
-        .with_context(|| format!("failed to spawn PTY command {program:?}"))?;
+        pair.slave
+            .spawn_command(command)
+            .with_context(|| format!("failed to spawn PTY command {program:?}"))?
+    };
     let process_id = child.process_id();
     #[cfg(unix)]
     let process_group_id = process_id;
@@ -527,7 +544,7 @@ async fn spawn_process_portable(
         };
         #[cfg(any(target_os = "macos", target_os = "linux"))]
         if let Some(session) = managed {
-            publish(session.wait(child));
+            session.wait_and_publish(child, publish);
             session.reap_when_idle();
             return;
         }

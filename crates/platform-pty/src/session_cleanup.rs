@@ -88,25 +88,31 @@ impl Session {
         }
     }
 
-    pub(crate) fn wait(&self, mut child: Child) -> i32 {
+    pub(crate) fn wait_and_publish(&self, mut child: Child, publish: impl FnOnce(i32)) {
         let status = observe_exit(self.sid, true);
+        let Ok(Some(code)) = status else {
+            // Never use an unverified numeric identifier after losing the child.
+            self.state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .closed = true;
+            publish(child.wait().map_or(-1, |status| status.exit_code() as i32));
+            return;
+        };
+        // Keep the child waitable until observers can see the exit. A
+        // concurrent close can mark the session closed, but cannot reap
+        // between waitid and publication. Wake observers outside the lock.
+        publish(code);
         let mut state = self
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let Ok(Some(code)) = status else {
-            // Never use an unverified numeric identifier after losing the child.
-            state.closed = true;
-            drop(state);
-            return child.wait().map_or(-1, |status| status.exit_code() as i32);
-        };
         state.exited = Some(child);
         // Preserve shell exit semantics for jobs such as nohup. If any
         // survive, keep the SID reserved until the broker closes the PTY.
         if state.closed {
             let _ = state.finish();
         }
-        code
     }
 
     /// After publishing a natural exit we may still own live jobs. Keep
@@ -399,6 +405,35 @@ mod tests {
         let sid = child.id();
         child.wait().unwrap();
         assert!(Session::new(sid).send(ProcessSignal::Kill).is_err());
+    }
+
+    #[test]
+    fn close_before_waiter_still_publishes_before_reaping() {
+        use std::os::unix::process::CommandExt as _;
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "exit 37"]);
+        // SAFETY: setsid is async-signal-safe and takes no arguments.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().unwrap();
+        let pid = child.id();
+        let session = Session::new(pid);
+        assert_eq!(observe_exit(pid, true).unwrap(), Some(37));
+        session.send(ProcessSignal::Kill).unwrap();
+        session.wait_and_publish(Box::new(child), |code| {
+            assert_eq!(code, 37);
+            assert_eq!(observe_exit(pid, false).unwrap(), Some(37));
+        });
+        assert_eq!(
+            observe_exit(pid, false).unwrap_err().raw_os_error(),
+            Some(libc::ECHILD)
+        );
     }
 
     #[test]
