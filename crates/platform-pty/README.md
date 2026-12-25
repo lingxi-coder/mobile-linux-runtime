@@ -11,7 +11,9 @@ PTY handles, resize support, and whole-process-tree termination.
 
 The PTY implementation is supplied by `portable-pty` 0.9.0. On Windows that
 crate uses ConPTY; this wrapper additionally assigns the child to a
-kill-on-close Job Object so descendants cannot outlive the PTY session.
+kill-on-close Job Object so descendants cannot outlive the PTY session. An
+application can ship a newer `conpty.dll`, but only beside its executable; the
+current folder and `PATH` are not searched.
 
 ## API
 

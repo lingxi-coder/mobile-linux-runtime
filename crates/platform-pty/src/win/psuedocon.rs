@@ -39,6 +39,7 @@ use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::AsRawHandle;
 use std::os::windows::io::FromRawHandle;
 use std::path::Path;
+use std::path::PathBuf;
 use std::ptr;
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -98,11 +99,16 @@ fn load_conpty() -> ConPtyFuncs {
         "this system does not support conpty.  Windows 10 October 2018 or newer is required",
     );
 
-    if let Ok(sideloaded) = ConPtyFuncs::open(Path::new("conpty.dll")) {
-        sideloaded
-    } else {
-        kernel
-    }
+    conpty_beside_executable()
+        .and_then(|path| ConPtyFuncs::open(&path).ok())
+        .unwrap_or(kernel)
+}
+
+/// An application may ship a newer `conpty.dll` beside its executable. It must be loaded
+/// by its full path: for the bare name Windows also searches the current folder and
+/// `PATH`, so a repository that contains such a file could run code in this process.
+fn conpty_beside_executable() -> Option<PathBuf> {
+    Some(env::current_exe().ok()?.with_file_name("conpty.dll"))
 }
 
 lazy_static! {
@@ -424,8 +430,17 @@ fn append_quoted(arg: &OsStr, cmdline: &mut Vec<u16>) {
 
 #[cfg(test)]
 mod tests {
+    use super::conpty_beside_executable;
     use super::windows_build_number;
     use super::MIN_CONPTY_BUILD;
+
+    #[test]
+    fn conpty_dll_is_named_by_its_full_path_beside_the_executable() {
+        let path = conpty_beside_executable().unwrap();
+        let executable = std::env::current_exe().unwrap();
+        assert!(path.is_absolute());
+        assert_eq!(path.parent(), executable.parent());
+    }
 
     #[test]
     fn windows_build_number_returns_value() {
