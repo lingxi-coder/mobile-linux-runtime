@@ -32,8 +32,19 @@ where
             on_line(String::from_utf8_lossy(&line).into_owned()).await?;
         }
         if pending.len() >= MAX_STDOUT_FRAGMENT_BYTES {
-            let fragment = std::mem::take(&mut pending);
-            on_line(String::from_utf8_lossy(&fragment).into_owned()).await?;
+            // Pipe reads can end inside a code point. Keep only the incomplete
+            // suffix for the next read, even if earlier bytes were malformed.
+            let end = pending
+                .iter()
+                .rposition(|byte| !matches!(byte, 0x80..=0xbf))
+                .filter(|&start| {
+                    std::str::from_utf8(&pending[start..])
+                        .is_err_and(|error| error.error_len().is_none())
+                })
+                .unwrap_or(pending.len());
+            let fragment = String::from_utf8_lossy(&pending[..end]).into_owned();
+            pending.drain(..end);
+            on_line(fragment).await?;
         }
     }
     trim_line_endings(&mut pending);

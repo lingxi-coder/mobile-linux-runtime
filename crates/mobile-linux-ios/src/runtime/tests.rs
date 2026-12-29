@@ -41,6 +41,7 @@ pub(super) struct TestProcessTransport {
     alive: AtomicBool,
     kills: AtomicU64,
     already_stopped: AtomicBool,
+    fail_next_poll: AtomicBool,
     events: Mutex<VecDeque<NativeBackgroundEventPayload>>,
     request: Mutex<Option<serde_json::Value>>,
     raw_calls: Mutex<Vec<&'static str>>,
@@ -133,6 +134,9 @@ impl TestProcessTransport {
         _: Option<u64>,
     ) -> Result<Vec<NativeBackgroundEventPayload>, MobileLinuxError> {
         assert_eq!(process_id, "test-process");
+        if self.fail_next_poll.swap(false, Ordering::AcqRel) {
+            return Err(MobileLinuxError::Io("poll interrupted".into()));
+        }
         // Deliberately expose the terminal event only after a separate
         // output poll, proving that kill alone is not considered reaping.
         let result: Vec<_> = self
@@ -292,6 +296,106 @@ async fn idempotent_boot_reuses_status_until_an_explicit_refresh() {
     runtime.invalidate_rootfs_snapshot();
     fs::write(root.join("new-rootfs-file"), b"replacement").unwrap();
     assert_eq!(runtime.boot().await.unwrap().installed_size_bytes, Some(11));
+}
+
+#[tokio::test]
+async fn background_drop_during_native_startup_kills_and_drains_owned_process() {
+    let temp = tempfile::tempdir().unwrap();
+    let (runtime, transport) = process_test_runtime(&temp);
+    transport.block_spawn.store(true, Ordering::Release);
+    let run_runtime = runtime.clone();
+    let caller = tokio::spawn(async move { run_runtime.spawn_background(command_request()).await });
+    wait_started(&transport).await;
+    caller.abort();
+    assert!(caller.await.unwrap_err().is_cancelled());
+    assert!(
+        runtime.state.lifecycle.try_lock().is_err(),
+        "startup lost its owner"
+    );
+    transport.release_spawn.notify_one();
+    let terminal = wait_terminal(&runtime).await;
+    assert_eq!(terminal.status, MobileLinuxTaskStatus::Cancelled);
+    assert!(!transport.alive.load(Ordering::Acquire));
+    assert_eq!(transport.kills.load(Ordering::Acquire), 1);
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn background_drop_after_send_before_acceptance_drains_owned_process() {
+    let temp = tempfile::tempdir().unwrap();
+    let (runtime, transport) = process_test_runtime(&temp);
+    let mut caller = runtime.spawn_background(command_request());
+    bounded(std::future::poll_fn(|cx| {
+        assert!(caller.as_mut().poll(cx).is_pending());
+        if runtime.state.tasks.lock().unwrap().is_empty() {
+            std::task::Poll::Pending
+        } else {
+            std::task::Poll::Ready(())
+        }
+    }))
+    .await;
+    // Let the owner send the handle without polling the response.
+    wait_started(&transport).await;
+    assert!(transport.alive.load(Ordering::Acquire));
+    assert!(runtime.state.lifecycle.try_lock().is_ok());
+    drop(caller);
+    let terminal = wait_terminal(&runtime).await;
+    assert_eq!(terminal.status, MobileLinuxTaskStatus::Cancelled);
+    assert!(!transport.alive.load(Ordering::Acquire));
+    assert_eq!(transport.kills.load(Ordering::Acquire), 1);
+}
+
+#[tokio::test]
+async fn background_poll_failure_terminates_and_drains_before_reporting_failure() {
+    let temp = tempfile::tempdir().unwrap();
+    let (runtime, transport) = process_test_runtime(&temp);
+    transport.fail_next_poll.store(true, Ordering::Release);
+    bounded(runtime.spawn_background(command_request()))
+        .await
+        .unwrap();
+    let terminal = wait_terminal(&runtime).await;
+    assert_eq!(terminal.status, MobileLinuxTaskStatus::Failed);
+    assert!(terminal.detail.unwrap().contains("poll interrupted"));
+    assert_eq!(transport.kills.load(Ordering::Acquire), 1);
+    assert!(!transport.alive.load(Ordering::Acquire));
+    assert!(runtime.read_events(None, 100).await.unwrap().iter().any(
+        |event| matches!(&event.kind, MobileLinuxEventKind::StdoutLine { line } if line == "final tail")
+    ));
+}
+
+#[tokio::test]
+async fn background_poll_failure_without_an_exit_event_keeps_cleanup_unverified() {
+    let temp = tempfile::tempdir().unwrap();
+    let (runtime, transport) = process_test_runtime(&temp);
+    transport.fail_next_poll.store(true, Ordering::Release);
+    transport.already_stopped.store(true, Ordering::Release);
+    bounded(runtime.spawn_background(command_request()))
+        .await
+        .unwrap();
+    let terminal = wait_terminal(&runtime).await;
+    assert_eq!(terminal.status, MobileLinuxTaskStatus::Failed);
+    let detail = terminal.detail.unwrap();
+    assert!(detail.contains("poll interrupted"));
+    assert!(detail.contains("cleanup unverified"));
+    assert_eq!(terminal.exit_code, None);
+}
+
+#[tokio::test]
+async fn background_accepted_handle_stays_live_until_explicit_kill() {
+    let temp = tempfile::tempdir().unwrap();
+    let (runtime, transport) = process_test_runtime(&temp);
+    let handle = bounded(runtime.spawn_background(command_request()))
+        .await
+        .unwrap();
+    tokio::task::yield_now().await;
+    assert_eq!(transport.kills.load(Ordering::Acquire), 0);
+    assert!(transport.alive.load(Ordering::Acquire));
+    bounded(runtime.kill(&handle)).await.unwrap();
+    assert_eq!(
+        wait_terminal(&runtime).await.status,
+        MobileLinuxTaskStatus::Cancelled
+    );
+    assert!(!transport.alive.load(Ordering::Acquire));
 }
 
 #[tokio::test]

@@ -9,7 +9,7 @@ use super::{
     background_terminal_state, decode_base64, native, parse_background_events,
     parse_background_kill_response, parse_process_id_response, BackgroundPollPayload,
     BackgroundProcessPayload, IosIshRuntime, NativeBackgroundEventPayload, NativeProcessStart,
-    RunRequestPayload, TaskControl, BACKGROUND_IDLE_POLL,
+    RunRequestPayload, TaskControl, BACKGROUND_IDLE_POLL, BACKGROUND_REAP_BUDGET,
 };
 
 impl IosIshRuntime {
@@ -109,15 +109,31 @@ impl IosIshRuntime {
         let runtime = self.clone();
         tokio::spawn(async move {
             let mut last_sequence = None;
+            let mut poll_failure: Option<(String, tokio::time::Instant)> = None;
             loop {
-                match runtime
-                    .native_poll_background(
-                        &native_process_id,
-                        last_sequence,
-                        mobile_linux_api::MAX_MOBILE_LINUX_EVENT_BATCH as u32,
-                    )
-                    .await
-                {
+                let poll = runtime.native_poll_background(
+                    &native_process_id,
+                    last_sequence,
+                    mobile_linux_api::MAX_MOBILE_LINUX_EVENT_BATCH as u32,
+                );
+                let result = if let Some((detail, deadline)) = &poll_failure {
+                    match tokio::time::timeout_at(*deadline, poll).await {
+                        Ok(result) if tokio::time::Instant::now() < *deadline => result,
+                        _ => {
+                            runtime.finish_task(
+                                &task_id,
+                                &task,
+                                MobileLinuxTaskStatus::Failed,
+                                None,
+                                Some(format!("{detail}; background cleanup unverified")),
+                            );
+                            break;
+                        }
+                    }
+                } else {
+                    poll.await
+                };
+                match result {
                     Ok(events) if events.is_empty() => {
                         if task.terminal_emitted.load(Ordering::Acquire) {
                             break;
@@ -125,7 +141,6 @@ impl IosIshRuntime {
                         tokio::time::sleep(BACKGROUND_IDLE_POLL).await;
                     }
                     Ok(events) => {
-                        let mut terminal = false;
                         for event in events {
                             last_sequence = Some(
                                 last_sequence
@@ -155,12 +170,21 @@ impl IosIshRuntime {
                                     ),
                                 },
                                 "process_exited" => {
-                                    let (status, exit_code, detail) = background_terminal_state(
-                                        task.cancel_requested.load(Ordering::Acquire),
-                                        &event,
-                                    );
+                                    let (status, exit_code, detail) =
+                                        if let Some((error, _)) = poll_failure {
+                                            (
+                                                MobileLinuxTaskStatus::Failed,
+                                                event.exit_code,
+                                                Some(error),
+                                            )
+                                        } else {
+                                            background_terminal_state(
+                                                task.cancel_requested.load(Ordering::Acquire),
+                                                &event,
+                                            )
+                                        };
                                     runtime.finish_task(&task_id, &task, status, exit_code, detail);
-                                    terminal = true;
+                                    return;
                                 }
                                 other => runtime.emit_runtime_error(
                                     Some(task_id.clone()),
@@ -168,20 +192,29 @@ impl IosIshRuntime {
                                 ),
                             }
                         }
-                        if terminal {
-                            break;
-                        }
                     }
                     Err(error) => {
-                        runtime.emit_runtime_error(Some(task_id.clone()), error.to_string());
-                        runtime.finish_task(
-                            &task_id,
-                            &task,
-                            MobileLinuxTaskStatus::Failed,
-                            None,
-                            Some(error.to_string()),
-                        );
-                        break;
+                        if poll_failure.is_none() {
+                            // Polling failed, but the process may still be alive. Request
+                            // termination once and drain from the last confirmed cursor.
+                            let mut detail = error.to_string();
+                            runtime.emit_runtime_error(Some(task_id.clone()), detail.clone());
+                            let deadline = tokio::time::Instant::now() + BACKGROUND_REAP_BUDGET;
+                            match tokio::time::timeout_at(
+                                deadline,
+                                runtime.native_kill_background(&native_process_id),
+                            )
+                            .await
+                            {
+                                Ok(Ok(_)) => {}
+                                Ok(Err(error)) => {
+                                    detail.push_str(&format!("; kill failed: {error}"))
+                                }
+                                Err(_) => detail.push_str("; kill timed out"),
+                            }
+                            poll_failure = Some((detail, deadline));
+                        }
+                        tokio::time::sleep(BACKGROUND_IDLE_POLL).await;
                     }
                 }
             }

@@ -1227,6 +1227,74 @@ async fn normal_child_exit_preserves_slow_sink_order_and_delivery() {
 }
 
 #[tokio::test]
+async fn streaming_preserves_utf8_across_stdout_fragment_boundaries() {
+    for prefix in [1, 2, 3] {
+        let input = format!("{}🌍结束\n", "x".repeat(MAX_STDOUT_FRAGMENT_BYTES - prefix));
+        let mut pieces = Vec::new();
+        let captured = read_stdout(input.as_bytes(), |line| {
+            pieces.push(line);
+            async { Ok(()) }
+        })
+        .await
+        .unwrap();
+        assert_eq!(captured, input.as_bytes());
+        assert!(pieces.iter().all(|piece| !piece.contains('\u{fffd}')));
+        assert_eq!(pieces.concat(), input.trim_end());
+    }
+}
+
+struct FailingStreamSink {
+    entered: tokio::sync::Notify,
+    fail_stdout: bool,
+}
+
+impl FailingStreamSink {
+    async fn deliver(&self, stdout: bool) -> Result<(), mobile_linux_api::ProcessError> {
+        if stdout == self.fail_stdout {
+            self.entered.notified().await;
+            Err(mobile_linux_api::ProcessError::Io("sink failed".into()))
+        } else {
+            self.entered.notify_one();
+            std::future::pending().await
+        }
+    }
+}
+
+#[async_trait]
+impl ProcessStreamSink for FailingStreamSink {
+    async fn stdout_line(&self, _: String) -> Result<(), mobile_linux_api::ProcessError> {
+        self.deliver(true).await
+    }
+
+    async fn stderr_chunk(&self, _: Vec<u8>) -> Result<(), mobile_linux_api::ProcessError> {
+        self.deliver(false).await
+    }
+}
+
+#[tokio::test]
+async fn streaming_error_joins_both_readers_before_publishing_failure() {
+    for fail_stdout in [true, false] {
+        let (_temp, runtime) = runtime();
+        let sink = Arc::new(FailingStreamSink {
+            entered: tokio::sync::Notify::new(),
+            fail_stdout,
+        });
+        let mut request = request();
+        request.command = "/bin/sh".into();
+        request.args = vec!["-c".into(), "printf 'out\\n'; printf 'err' >&2".into()];
+        let error = io_test_timeout(runtime.run_streaming(request, sink.clone()))
+            .await
+            .unwrap_err();
+        assert!(matches!(error, MobileLinuxError::Io(detail) if detail.contains("sink failed")));
+        assert_eq!(Arc::strong_count(&sink), 1, "foreign callback still owned");
+        assert_eq!(
+            runtime.list_tasks().await.unwrap()[0].status,
+            MobileLinuxTaskStatus::Failed
+        );
+    }
+}
+
+#[tokio::test]
 async fn normal_stream_sink_failure_remains_a_typed_error() {
     let (_temp, runtime) = runtime();
     let sink = Arc::new(SlowStreamSink {

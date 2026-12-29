@@ -412,8 +412,18 @@ impl AndroidProotRuntime {
                 return Err(error);
             }
         };
-        let stdout = join_reader(stdout_task, "stdout").await?;
-        let stderr = join_reader(stderr_task, "stderr").await?;
+        // Either callback can fail while the other is pending. Interrupt
+        // delivery on the first error, but own both drains until they finish.
+        let drain = async |reader, stream| {
+            let result = join_reader(reader, stream).await;
+            if result.is_err() {
+                stop_delivery.send_replace(true);
+            }
+            result
+        };
+        let (stdout, stderr) =
+            tokio::join!(drain(stdout_task, "stdout"), drain(stderr_task, "stderr"));
+        let (stdout, stderr) = (stdout?, stderr?);
         timed_out |= stream_timed_out.load(Ordering::Acquire);
         let cancelled = task.cancel_requested.load(Ordering::Acquire);
         if exit_code == 0 && !cancelled && !timed_out {

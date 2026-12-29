@@ -195,7 +195,7 @@ impl MobileLinuxRuntime for IosIshRuntime {
         self.ensure_session_open()?;
         validate_request(&request)?;
         self.boot().await?;
-        let _lifecycle = self.state.lifecycle.lock().await;
+        let startup = self.state.lifecycle.clone().lock_owned().await;
         self.ensure_session_open()?;
         let mounts = self.merged_mounts(&request.mounts)?;
         self.apply_mounts(&mounts).await?;
@@ -204,41 +204,59 @@ impl MobileLinuxRuntime for IosIshRuntime {
             display_command(&request.command, &request.args),
             MobileLinuxTaskStatus::Backgrounded,
         );
-        let native_start = match self.native_spawn_background(&request, &mounts, true).await {
-            Ok(start) if !start.process_id.trim().is_empty() => start,
-            Ok(_) => {
-                let error = MobileLinuxError::Io(
-                    "native background spawn returned an empty process id".to_string(),
-                );
-                self.finish_task(
-                    &task_id,
-                    &task,
-                    MobileLinuxTaskStatus::Failed,
-                    None,
-                    Some(error.to_string()),
-                );
-                return Err(error);
+        let runtime = self.clone();
+        let (reply, response) = tokio::sync::oneshot::channel();
+        let (accept, accepted) = tokio::sync::oneshot::channel();
+        // A dropped caller cannot cancel native startup. Keep ownership and
+        // the lifecycle lock until the reader can drain the published handle.
+        tokio::spawn(async move {
+            let started = runtime
+                .native_spawn_background(&request, &mounts, true)
+                .await
+                .and_then(|start| {
+                    if start.process_id.trim().is_empty() {
+                        return Err(MobileLinuxError::Io(
+                            "native background spawn returned an empty process id".into(),
+                        ));
+                    }
+                    Ok(start)
+                });
+            let native_start = match started {
+                Ok(start) => start,
+                Err(error) => {
+                    runtime.finish_task(
+                        &task_id,
+                        &task,
+                        MobileLinuxTaskStatus::Failed,
+                        None,
+                        Some(error.to_string()),
+                    );
+                    let _ = reply.send(Err(error));
+                    return;
+                }
+            };
+            *task
+                .native_handle
+                .lock()
+                .expect("ios-ish native handle mutex") = Some(native_start.process_id.clone());
+            runtime.spawn_background_reader(task_id.clone(), native_start.process_id, task);
+            drop(startup);
+            let handle = LinuxProcessHandle {
+                id: task_id,
+                enforcement: native_start.enforcement,
+            };
+            // Sending a handle does not prove the foreign future consumed it.
+            if reply.send(Ok(handle.clone())).is_err() || accepted.await.is_err() {
+                if let Err(error) = runtime.kill(&handle).await {
+                    runtime.emit_runtime_error(Some(handle.id), error.to_string());
+                }
             }
-            Err(error) => {
-                self.finish_task(
-                    &task_id,
-                    &task,
-                    MobileLinuxTaskStatus::Failed,
-                    None,
-                    Some(error.to_string()),
-                );
-                return Err(error);
-            }
-        };
-        *task
-            .native_handle
-            .lock()
-            .expect("ios-ish native handle mutex") = Some(native_start.process_id.clone());
-        self.spawn_background_reader(task_id.clone(), native_start.process_id, task);
-        Ok(LinuxProcessHandle {
-            id: task_id,
-            enforcement: native_start.enforcement,
-        })
+        });
+        let result = response.await.map_err(|error| {
+            MobileLinuxError::Io(format!("background startup owner failed: {error}"))
+        })?;
+        let _ = accept.send(());
+        result
     }
 
     async fn kill(&self, handle: &LinuxProcessHandle) -> Result<(), MobileLinuxError> {
