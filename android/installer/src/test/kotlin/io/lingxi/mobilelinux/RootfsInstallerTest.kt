@@ -184,46 +184,52 @@ class LinuxRuntimeBridgeRootfsInstallerTest {
         const val sourcePinsFileName = "mobile-linux-pins.json"
     }
 
+    // Keep the actual archive and expected inventory independent for mismatch tests.
+    private inner class BusyboxSymlink(
+        content: String = "busybox",
+        archiveTarget: String = "/bin/busybox",
+        manifestTarget: String = "/bin/busybox",
+        manifestArchiveSha: String? = null,
+    ) {
+        private val archiveName = "alpine-minirootfs-3.21.3-aarch64.tar.gz"
+        private val busybox = content.toByteArray(StandardCharsets.UTF_8)
+        private val archive = tarGz(
+            TarSpec.file("bin/busybox", busybox, 493),
+            TarSpec.symlink("bin/sh", archiveTarget),
+        )
+        private val manifest = manifestJson(
+            archiveName = archiveName,
+            archiveBytes = archive,
+            immutableFiles = listOf(
+                immutableFile("/bin/busybox", busybox),
+                immutableSymlink("/bin/sh", manifestTarget),
+            ),
+            executableAllowlist = listOf(
+                RootfsAllowlistEntryData("/bin/busybox", sha256(busybox), "interpreter", busybox.size.toLong()),
+            ),
+            archiveSha256 = manifestArchiveSha ?: sha256(archive),
+        )
+
+        fun stage(managedRoot: File, persistManifest: ((String) -> Unit)? = null) =
+            RootfsInstaller.stage(
+                managedRoot = managedRoot,
+                expectedRootfsVersion = "3.21.3",
+                expectedArchiveSha = sha256(archive),
+                expectedManifestAbi = "arm64",
+                archiveName = archiveName,
+                manifestJson = manifest,
+                sbomJson = sbomJson("busybox"),
+                expectedBrandProfile = testBrand,
+                copyArchive = { it.writeBytes(archive) },
+                persistManifest = persistManifest,
+            )
+    }
+
     @Test
     fun stage_mapsAbsoluteGuestSymlinksInsideExtractionRoot_andPersistsManifest() {
         val managedRoot = Files.createTempDirectory("rootfs-stage-success").toFile()
         try {
-            val archiveName = "alpine-minirootfs-3.21.3-aarch64.tar.gz"
-            val busybox = "#!/bin/sh\necho busybox\n".toByteArray(StandardCharsets.UTF_8)
-            val archiveBytes = tarGz(
-                TarSpec.file("bin/busybox", busybox, 493),
-                TarSpec.symlink("bin/sh", "/bin/busybox"),
-            )
-            val immutable = listOf(
-                immutableFile("/bin/busybox", busybox),
-                immutableSymlink("/bin/sh", "/bin/busybox"),
-            )
-            val manifestJson = manifestJson(
-                archiveName = archiveName,
-                archiveBytes = archiveBytes,
-                immutableFiles = immutable,
-                executableAllowlist = listOf(
-                    RootfsAllowlistEntryData(
-                        path = "/bin/busybox",
-                        sha256 = sha256(busybox),
-                        kind = "interpreter",
-                        sizeBytes = busybox.size.toLong(),
-                    ),
-                ),
-            )
-
-            val result = RootfsInstaller.stage(
-                managedRoot = managedRoot,
-                expectedRootfsVersion = "3.21.3",
-                expectedArchiveSha = sha256(archiveBytes),
-                expectedManifestAbi = "arm64",
-                archiveName = archiveName,
-                manifestJson = manifestJson,
-                sbomJson = sbomJson("busybox"),
-                expectedBrandProfile = testBrand,
-                copyArchive = { target -> target.writeBytes(archiveBytes) },
-            )
-
+            val result = BusyboxSymlink(content = "#!/bin/sh\necho busybox\n").stage(managedRoot)
             val stagedRoot = result.stagedRoot.toPath()
             assertTrue(Files.isRegularFile(stagedRoot.resolve("bin/busybox")))
             assertEquals(
@@ -242,41 +248,9 @@ class LinuxRuntimeBridgeRootfsInstallerTest {
     fun stage_rejectsAbsoluteGuestSymlinkEscapes() {
         val managedRoot = Files.createTempDirectory("rootfs-stage-escape").toFile()
         try {
-            val archiveName = "alpine-minirootfs-3.21.3-aarch64.tar.gz"
-            val busybox = "busybox".toByteArray(StandardCharsets.UTF_8)
-            val archiveBytes = tarGz(
-                TarSpec.file("bin/busybox", busybox, 493),
-                TarSpec.symlink("bin/sh", "/../../etc/passwd"),
-            )
-            val immutable = listOf(
-                immutableFile("/bin/busybox", busybox),
-                immutableSymlink("/bin/sh", "/bin/busybox"),
-            )
-
+            val fixture = BusyboxSymlink(archiveTarget = "/../../etc/passwd")
             assertThrows(IllegalStateException::class.java) {
-                RootfsInstaller.stage(
-                    managedRoot = managedRoot,
-                    expectedRootfsVersion = "3.21.3",
-                    expectedArchiveSha = sha256(archiveBytes),
-                    expectedManifestAbi = "arm64",
-                    archiveName = archiveName,
-                    manifestJson = manifestJson(
-                        archiveName = archiveName,
-                        archiveBytes = archiveBytes,
-                        immutableFiles = immutable,
-                        executableAllowlist = listOf(
-                            RootfsAllowlistEntryData(
-                                path = "/bin/busybox",
-                                sha256 = sha256(busybox),
-                                kind = "interpreter",
-                                sizeBytes = busybox.size.toLong(),
-                            ),
-                        ),
-                    ),
-                    sbomJson = sbomJson("busybox"),
-                    expectedBrandProfile = testBrand,
-                    copyArchive = { target -> target.writeBytes(archiveBytes) },
-                )
+                fixture.stage(managedRoot)
             }
 
             assertFalse(File(managedRoot, "staged/3.21.3").exists())
@@ -290,43 +264,9 @@ class LinuxRuntimeBridgeRootfsInstallerTest {
     fun stage_rejectsManifestArchiveMismatch_withoutPublishingState() {
         val managedRoot = Files.createTempDirectory("rootfs-stage-archive-mismatch").toFile()
         try {
-            val archiveName = "alpine-minirootfs-3.21.3-aarch64.tar.gz"
-            val busybox = "busybox".toByteArray(StandardCharsets.UTF_8)
-            val archiveBytes = tarGz(
-                TarSpec.file("bin/busybox", busybox, 493),
-                TarSpec.symlink("bin/sh", "/bin/busybox"),
-            )
-            val immutable = listOf(
-                immutableFile("/bin/busybox", busybox),
-                immutableSymlink("/bin/sh", "/bin/busybox"),
-            )
-            val manifestJson = manifestJson(
-                archiveName = archiveName,
-                archiveBytes = archiveBytes,
-                immutableFiles = immutable,
-                executableAllowlist = listOf(
-                    RootfsAllowlistEntryData(
-                        path = "/bin/busybox",
-                        sha256 = sha256(busybox),
-                        kind = "interpreter",
-                        sizeBytes = busybox.size.toLong(),
-                    ),
-                ),
-                archiveSha256 = "0".repeat(64),
-            )
-
+            val fixture = BusyboxSymlink(manifestArchiveSha = "0".repeat(64))
             assertThrows(IllegalStateException::class.java) {
-                RootfsInstaller.stage(
-                    managedRoot = managedRoot,
-                    expectedRootfsVersion = "3.21.3",
-                    expectedArchiveSha = sha256(archiveBytes),
-                    expectedManifestAbi = "arm64",
-                    archiveName = archiveName,
-                    manifestJson = manifestJson,
-                    sbomJson = sbomJson("busybox"),
-                    expectedBrandProfile = testBrand,
-                    copyArchive = { target -> target.writeBytes(archiveBytes) },
-                )
+                fixture.stage(managedRoot)
             }
 
             assertFalse(File(managedRoot, "staged/3.21.3").exists())
@@ -340,42 +280,9 @@ class LinuxRuntimeBridgeRootfsInstallerTest {
     fun stage_rejectsContentMismatch_withoutPublishingState() {
         val managedRoot = Files.createTempDirectory("rootfs-stage-content-mismatch").toFile()
         try {
-            val archiveName = "alpine-minirootfs-3.21.3-aarch64.tar.gz"
-            val busybox = "busybox".toByteArray(StandardCharsets.UTF_8)
-            val archiveBytes = tarGz(
-                TarSpec.file("bin/busybox", busybox, 493),
-                TarSpec.symlink("bin/sh", "/bin/busybox"),
-            )
-            val immutable = listOf(
-                immutableFile("/bin/busybox", busybox),
-                immutableSymlink("/bin/sh", "/bin/NOT-BUSYBOX"),
-            )
-            val manifestJson = manifestJson(
-                archiveName = archiveName,
-                archiveBytes = archiveBytes,
-                immutableFiles = immutable,
-                executableAllowlist = listOf(
-                    RootfsAllowlistEntryData(
-                        path = "/bin/busybox",
-                        sha256 = sha256(busybox),
-                        kind = "interpreter",
-                        sizeBytes = busybox.size.toLong(),
-                    ),
-                ),
-            )
-
+            val fixture = BusyboxSymlink(manifestTarget = "/bin/NOT-BUSYBOX")
             assertThrows(IllegalStateException::class.java) {
-                RootfsInstaller.stage(
-                    managedRoot = managedRoot,
-                    expectedRootfsVersion = "3.21.3",
-                    expectedArchiveSha = sha256(archiveBytes),
-                    expectedManifestAbi = "arm64",
-                    archiveName = archiveName,
-                    manifestJson = manifestJson,
-                    sbomJson = sbomJson("busybox"),
-                    expectedBrandProfile = testBrand,
-                    copyArchive = { target -> target.writeBytes(archiveBytes) },
-                )
+                fixture.stage(managedRoot)
             }
 
             assertFalse(File(managedRoot, "staged/3.21.3").exists())
@@ -389,42 +296,9 @@ class LinuxRuntimeBridgeRootfsInstallerTest {
     fun stage_cleansPublishedRootWhenManifestPersistenceFails() {
         val managedRoot = Files.createTempDirectory("rootfs-stage-persist-failure").toFile()
         try {
-            val archiveName = "alpine-minirootfs-3.21.3-aarch64.tar.gz"
-            val busybox = "busybox".toByteArray(StandardCharsets.UTF_8)
-            val archiveBytes = tarGz(
-                TarSpec.file("bin/busybox", busybox, 493),
-                TarSpec.symlink("bin/sh", "/bin/busybox"),
-            )
-            val immutable = listOf(
-                immutableFile("/bin/busybox", busybox),
-                immutableSymlink("/bin/sh", "/bin/busybox"),
-            )
-
+            val fixture = BusyboxSymlink()
             assertThrows(IOException::class.java) {
-                RootfsInstaller.stage(
-                    managedRoot = managedRoot,
-                    expectedRootfsVersion = "3.21.3",
-                    expectedArchiveSha = sha256(archiveBytes),
-                    expectedManifestAbi = "arm64",
-                    archiveName = archiveName,
-                    manifestJson = manifestJson(
-                        archiveName = archiveName,
-                        archiveBytes = archiveBytes,
-                        immutableFiles = immutable,
-                        executableAllowlist = listOf(
-                            RootfsAllowlistEntryData(
-                                path = "/bin/busybox",
-                                sha256 = sha256(busybox),
-                                kind = "interpreter",
-                                sizeBytes = busybox.size.toLong(),
-                            ),
-                        ),
-                    ),
-                    sbomJson = sbomJson("busybox"),
-                    expectedBrandProfile = testBrand,
-                    copyArchive = { target -> target.writeBytes(archiveBytes) },
-                    persistManifest = { throw IOException("disk full") },
-                )
+                fixture.stage(managedRoot) { throw IOException("disk full") }
             }
 
             assertFalse(File(managedRoot, "staged/3.21.3").exists())

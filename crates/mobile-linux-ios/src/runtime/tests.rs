@@ -634,16 +634,12 @@ fn raw_closed_response(transport: &TestProcessTransport) {
         .push_back(Ok(r#"{"ok":true,"closed":true,"exit_code":0}"#.into()));
 }
 
-#[tokio::test]
-async fn raw_cancelled_read_replays_unaccepted_output_before_a_second_read() {
-    let temp = tempfile::tempdir().unwrap();
-    let (runtime, transport) = process_test_runtime(&temp);
-    let handle = bounded(runtime.open_raw_stdio(raw_request(NetworkPolicy::Allowed)))
-        .await
-        .unwrap();
-    transport.raw_read_responses.lock().unwrap().push_back(Ok(
-        r#"{"ok":true,"stdout_base64":"YWJjZA==","stderr_base64":"ZWY=","closed":true,"exit_code":0}"#.into(),
-    ));
+// Leave the native read blocked. Each test decides when to release it relative to stop.
+async fn abort_blocked_reader(
+    runtime: &IosIshRuntime,
+    transport: &TestProcessTransport,
+    handle: &RawStdioSessionHandle,
+) {
     transport.raw_read_blocked.store(true, Ordering::Release);
     let reader_runtime = runtime.clone();
     let reader_handle = handle.clone();
@@ -657,6 +653,19 @@ async fn raw_cancelled_read_replays_unaccepted_output_before_a_second_read() {
     .await;
     reader.abort();
     let _ = reader.await;
+}
+
+#[tokio::test]
+async fn raw_cancelled_read_replays_unaccepted_output_before_a_second_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let (runtime, transport) = process_test_runtime(&temp);
+    let handle = bounded(runtime.open_raw_stdio(raw_request(NetworkPolicy::Allowed)))
+        .await
+        .unwrap();
+    transport.raw_read_responses.lock().unwrap().push_back(Ok(
+        r#"{"ok":true,"stdout_base64":"YWJjZA==","stderr_base64":"ZWY=","closed":true,"exit_code":0}"#.into(),
+    ));
+    abort_blocked_reader(&runtime, &transport, &handle).await;
     transport.raw_read_blocked.store(false, Ordering::Release);
     transport.raw_read_release.notify_one();
     let first = bounded(runtime.read_raw_stdio(&handle, 2)).await.unwrap();
@@ -707,19 +716,7 @@ async fn raw_stop_collects_cancelled_inflight_read_and_late_output_without_false
         Ok(r#"{"ok":true,"stdout_base64":"ZWFybHk=","closed":false}"#.into()),
         Ok(r#"{"ok":true,"stdout_base64":"bGF0ZQ==","stderr_base64":"d2Fybg==","closed":true,"exit_code":137}"#.into()),
     ]);
-    transport.raw_read_blocked.store(true, Ordering::Release);
-    let reader_runtime = runtime.clone();
-    let reader_handle = handle.clone();
-    let reader =
-        tokio::spawn(async move { reader_runtime.read_raw_stdio(&reader_handle, 64).await });
-    bounded(async {
-        while !transport.raw_read_entered.load(Ordering::Acquire) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await;
-    reader.abort();
-    let _ = reader.await;
+    abort_blocked_reader(&runtime, &transport, &handle).await;
     let stopping_runtime = runtime.clone();
     let stopping_handle = handle.clone();
     let stop =
@@ -1293,8 +1290,20 @@ async fn raw_open_caller_drop_during_native_start_waits_and_cleans_up() {
     );
 }
 
-#[tokio::test]
-async fn shutdown_can_close_a_delivered_but_unaccepted_raw_open() {
+// Poll exactly once, then wait for delivery without accepting the session.
+async fn unaccepted_raw_open<'a>(
+    runtime: &'a IosIshRuntime,
+    transport: &TestProcessTransport,
+) -> (
+    std::task::Waker,
+    std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<RawStdioSessionHandle, MobileLinuxError>>
+                + Send
+                + 'a,
+        >,
+    >,
+) {
     struct WakeFlag(AtomicBool);
     impl std::task::Wake for WakeFlag {
         fn wake(self: Arc<Self>) {
@@ -1305,15 +1314,13 @@ async fn shutdown_can_close_a_delivered_but_unaccepted_raw_open() {
         }
     }
 
-    let temp = tempfile::tempdir().unwrap();
-    let (runtime, transport) = process_test_runtime(&temp);
-    raw_closed_response(&transport);
+    raw_closed_response(transport);
     transport.raw_close_blocked.store(true, Ordering::Release);
     // Complete the asynchronous rootfs status refresh before testing the handoff wake.
     runtime.boot().await.unwrap();
     let flag = Arc::new(WakeFlag(AtomicBool::new(false)));
     let waker = std::task::Waker::from(flag.clone());
-    let mut open = Box::pin(runtime.open_raw_stdio(raw_request(NetworkPolicy::Allowed)));
+    let mut open = runtime.open_raw_stdio(raw_request(NetworkPolicy::Allowed));
     {
         let mut context = std::task::Context::from_waker(&waker);
         assert!(std::future::Future::poll(open.as_mut(), &mut context).is_pending());
@@ -1324,6 +1331,14 @@ async fn shutdown_can_close_a_delivered_but_unaccepted_raw_open() {
         }
     })
     .await;
+    (waker, open)
+}
+
+#[tokio::test]
+async fn shutdown_can_close_a_delivered_but_unaccepted_raw_open() {
+    let temp = tempfile::tempdir().unwrap();
+    let (runtime, transport) = process_test_runtime(&temp);
+    let (waker, mut open) = unaccepted_raw_open(&runtime, &transport).await;
     // Keep the delivered response alive without accepting it until shutdown.
     let shutdown_runtime = runtime.clone();
     let shutdown = tokio::spawn(async move { shutdown_runtime.shutdown().await });
@@ -1362,35 +1377,9 @@ async fn shutdown_reports_a_lifecycle_owner_that_does_not_release() {
 
 #[tokio::test]
 async fn dropped_shutdown_still_revokes_an_unaccepted_raw_open() {
-    struct WakeFlag(AtomicBool);
-    impl std::task::Wake for WakeFlag {
-        fn wake(self: Arc<Self>) {
-            self.0.store(true, Ordering::Release);
-        }
-        fn wake_by_ref(self: &Arc<Self>) {
-            self.0.store(true, Ordering::Release);
-        }
-    }
-
     let temp = tempfile::tempdir().unwrap();
     let (runtime, transport) = process_test_runtime(&temp);
-    raw_closed_response(&transport);
-    transport.raw_close_blocked.store(true, Ordering::Release);
-    // Complete the asynchronous rootfs status refresh before testing the handoff wake.
-    runtime.boot().await.unwrap();
-    let flag = Arc::new(WakeFlag(AtomicBool::new(false)));
-    let waker = std::task::Waker::from(flag.clone());
-    let mut open = Box::pin(runtime.open_raw_stdio(raw_request(NetworkPolicy::Allowed)));
-    {
-        let mut context = std::task::Context::from_waker(&waker);
-        assert!(std::future::Future::poll(open.as_mut(), &mut context).is_pending());
-    }
-    bounded(async {
-        while !flag.0.load(Ordering::Acquire) {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await;
+    let (_waker, open) = unaccepted_raw_open(&runtime, &transport).await;
     let shutdown_runtime = runtime.clone();
     let shutdown = tokio::spawn(async move { shutdown_runtime.shutdown().await });
     bounded(async {
@@ -1414,6 +1403,21 @@ async fn dropped_shutdown_still_revokes_an_unaccepted_raw_open() {
         *transport.raw_calls.lock().unwrap(),
         vec!["close", "read", "dispose"]
     );
+}
+
+async fn wait_for_raw_session_removal(runtime: &IosIshRuntime, handle: &RawStdioSessionHandle) {
+    bounded(async {
+        while runtime
+            .state
+            .raw_stdio
+            .lock()
+            .unwrap()
+            .contains_key(&handle.id)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -1445,18 +1449,7 @@ async fn shutdown_reports_stalled_raw_close_and_retains_its_owner() {
     assert_eq!(transport.raw_ids.lock().unwrap().len(), ids_before);
     transport.raw_close_blocked.store(false, Ordering::Release);
     transport.raw_close_release.notify_one();
-    bounded(async {
-        while runtime
-            .state
-            .raw_stdio
-            .lock()
-            .unwrap()
-            .contains_key(&handle.id)
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await;
+    wait_for_raw_session_removal(&runtime, &handle).await;
 }
 
 #[test]
@@ -1581,18 +1574,7 @@ async fn raw_close_caller_drop_does_not_abandon_native_cleanup() {
         .unwrap()
         .contains_key(&handle.id));
     transport.raw_close_release.notify_one();
-    bounded(async {
-        while runtime
-            .state
-            .raw_stdio
-            .lock()
-            .unwrap()
-            .contains_key(&handle.id)
-        {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await;
+    wait_for_raw_session_removal(&runtime, &handle).await;
     assert_eq!(
         *transport.raw_calls.lock().unwrap(),
         vec!["close", "read", "dispose"]

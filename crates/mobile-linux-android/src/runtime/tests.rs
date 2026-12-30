@@ -184,9 +184,12 @@ async fn launch_mode(runtime: &AndroidProotRuntime, mode: u8) -> Result<(), Mobi
     }
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn every_launch_waits_for_rootfs_work_before_creating_a_task() {
-    let (_temp, runtime) = runtime();
+async fn queue_launches_behind_rootfs_work(
+    runtime: &AndroidProotRuntime,
+) -> (
+    tokio::sync::OwnedSemaphorePermit,
+    Vec<tokio::task::JoinHandle<Result<(), MobileLinuxError>>>,
+) {
     let permit = runtime
         .state
         .rootfs_work
@@ -202,6 +205,13 @@ async fn every_launch_waits_for_rootfs_work_before_creating_a_task() {
         }));
     }
     tokio::task::yield_now().await;
+    (permit, callers)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn every_launch_waits_for_rootfs_work_before_creating_a_task() {
+    let (_temp, runtime) = runtime();
+    let (permit, callers) = queue_launches_behind_rootfs_work(&runtime).await;
     assert!(runtime.list_tasks().await.unwrap().is_empty());
     assert!(callers.iter().all(|caller| !caller.is_finished()));
     fs::remove_file(runtime.state.config.active_root().join("bin/sh")).unwrap();
@@ -218,21 +228,7 @@ async fn every_launch_waits_for_rootfs_work_before_creating_a_task() {
 #[tokio::test(flavor = "current_thread")]
 async fn cancelled_launch_waiting_for_verification_never_admits_a_child() {
     let (_temp, runtime) = runtime();
-    let permit = runtime
-        .state
-        .rootfs_work
-        .clone()
-        .acquire_owned()
-        .await
-        .unwrap();
-    let mut callers = Vec::new();
-    for mode in 0..4 {
-        let execution_runtime = runtime.clone();
-        callers.push(tokio::spawn(async move {
-            launch_mode(&execution_runtime, mode).await
-        }));
-    }
-    tokio::task::yield_now().await;
+    let (permit, callers) = queue_launches_behind_rootfs_work(&runtime).await;
     for caller in callers {
         caller.abort();
         assert!(caller.await.unwrap_err().is_cancelled());
@@ -245,21 +241,7 @@ async fn cancelled_launch_waiting_for_verification_never_admits_a_child() {
 #[tokio::test(flavor = "current_thread")]
 async fn shutdown_revokes_every_queued_launch_and_later_execution_can_restart() {
     let (_temp, runtime) = runtime();
-    let permit = runtime
-        .state
-        .rootfs_work
-        .clone()
-        .acquire_owned()
-        .await
-        .unwrap();
-    let mut callers = Vec::new();
-    for mode in 0..4 {
-        let execution_runtime = runtime.clone();
-        callers.push(tokio::spawn(async move {
-            launch_mode(&execution_runtime, mode).await
-        }));
-    }
-    tokio::task::yield_now().await;
+    let (permit, callers) = queue_launches_behind_rootfs_work(&runtime).await;
     assert!(callers.iter().all(|caller| !caller.is_finished()));
     // Shutdown must revoke admission without waiting for the saturated blocking
     // lane. None of these requests has registered a process or PTY task yet.
@@ -1902,6 +1884,19 @@ async fn event_reads_are_ordered_and_exclusive() {
     assert_eq!(rest.len(), 1);
 }
 
+fn is_terminal_transition(kind: &MobileLinuxEventKind) -> bool {
+    matches!(
+        kind,
+        MobileLinuxEventKind::TaskStatusChanged {
+            status: MobileLinuxTaskStatus::Completed
+                | MobileLinuxTaskStatus::Failed
+                | MobileLinuxTaskStatus::Cancelled
+                | MobileLinuxTaskStatus::TimedOut,
+            ..
+        }
+    )
+}
+
 #[tokio::test]
 async fn run_keeps_stdout_and_stderr_separate_and_emits_one_terminal_state() {
     let (_temp, runtime) = runtime();
@@ -1924,18 +1919,7 @@ async fn run_keeps_stdout_and_stderr_separate_and_emits_one_terminal_state() {
         .await
         .expect("events")
         .into_iter()
-        .filter(|event| {
-            matches!(
-                event.kind,
-                MobileLinuxEventKind::TaskStatusChanged {
-                    status: MobileLinuxTaskStatus::Completed
-                        | MobileLinuxTaskStatus::Failed
-                        | MobileLinuxTaskStatus::Cancelled
-                        | MobileLinuxTaskStatus::TimedOut,
-                    ..
-                }
-            )
-        })
+        .filter(|event| is_terminal_transition(&event.kind))
         .count();
     assert_eq!(terminal_events, 1);
 }
@@ -2086,18 +2070,7 @@ fn terminal_transition_is_emitted_once() {
         .lock()
         .expect("events")
         .iter()
-        .filter(|event| {
-            matches!(
-                event.kind,
-                MobileLinuxEventKind::TaskStatusChanged {
-                    status: MobileLinuxTaskStatus::Completed
-                        | MobileLinuxTaskStatus::Failed
-                        | MobileLinuxTaskStatus::Cancelled
-                        | MobileLinuxTaskStatus::TimedOut,
-                    ..
-                }
-            )
-        })
+        .filter(|event| is_terminal_transition(&event.kind))
         .count();
     assert_eq!(terminal, 1);
 }

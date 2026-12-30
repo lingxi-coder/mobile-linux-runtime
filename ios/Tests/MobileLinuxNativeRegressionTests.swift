@@ -807,8 +807,8 @@ final class MobileLinuxNativeRegressionTests: XCTestCase {
         XCTAssertTrue(mounts.contains { $0.guestPath == "/home/lingxi" && !$0.readOnly })
     }
 
-    func testExecutionMountScopeRestoresPersistentMountsAfterIsolatedSuccess() throws {
-        var runtimeMounts = [
+    private func isolatedExecutionMounts() -> (persistent: [LXISHMountSpec], requested: [LXISHMountSpec]) {
+        let runtimeMounts = [
             LXISHMountSpec(hostPath: "/host/home", guestPath: "/root", readOnly: false, purpose: "home"),
             LXISHMountSpec(
                 hostPath: "/host/workspace",
@@ -825,11 +825,35 @@ final class MobileLinuxNativeRegressionTests: XCTestCase {
                 purpose: "external"
             )
         ]
+        return (runtimeMounts, requestedMounts)
+    }
+
+    private func assertPersistentMountsRestored(
+        _ runtimeMounts: [LXISHMountSpec], applied: [([String], Bool)],
+        file: StaticString = #filePath, line: UInt = #line
+    ) {
+        XCTAssertEqual(runtimeMounts.map(\.guestPath), [
+            "/root",
+            "/home/lingxi/.lingxi-workspaces/12345678-1234-4abc-8def-1234567890ab",
+        ], file: file, line: line)
+        XCTAssertEqual(applied.count, 2, file: file, line: line)
+        XCTAssertEqual(applied[0].0, ["/var/lingxi/project-mounts/abcd1234/store/project"], file: file, line: line)
+        XCTAssertFalse(applied[0].1, file: file, line: line)
+        XCTAssertEqual(applied[1].0, [
+            "/root",
+            "/home/lingxi/.lingxi-workspaces/12345678-1234-4abc-8def-1234567890ab",
+        ], file: file, line: line)
+        XCTAssertTrue(applied[1].1, file: file, line: line)
+    }
+
+    func testExecutionMountScopeRestoresPersistentMountsAfterIsolatedSuccess() throws {
+        let mounts = isolatedExecutionMounts()
+        var runtimeMounts = mounts.persistent
         var applied: [([String], Bool)] = []
 
         let result = try LXISHExecutionMountScope.withMounts(
             runtimeMounts: &runtimeMounts,
-            requestedMounts: requestedMounts,
+            requestedMounts: mounts.requested,
             includeDefaultMounts: false,
             apply: { mounts, includeDefaultMounts in
                 applied.append((mounts.map(\.guestPath), includeDefaultMounts))
@@ -838,44 +862,18 @@ final class MobileLinuxNativeRegressionTests: XCTestCase {
         )
 
         XCTAssertEqual(result, "ok")
-        XCTAssertEqual(runtimeMounts.map(\.guestPath), [
-            "/root",
-            "/home/lingxi/.lingxi-workspaces/12345678-1234-4abc-8def-1234567890ab",
-        ])
-        XCTAssertEqual(applied.count, 2)
-        XCTAssertEqual(applied[0].0, ["/var/lingxi/project-mounts/abcd1234/store/project"])
-        XCTAssertFalse(applied[0].1)
-        XCTAssertEqual(applied[1].0, [
-            "/root",
-            "/home/lingxi/.lingxi-workspaces/12345678-1234-4abc-8def-1234567890ab",
-        ])
-        XCTAssertTrue(applied[1].1)
+        assertPersistentMountsRestored(runtimeMounts, applied: applied)
     }
 
     func testExecutionMountScopeRestoresPersistentMountsAfterIsolatedFailure() {
-        var runtimeMounts = [
-            LXISHMountSpec(hostPath: "/host/home", guestPath: "/root", readOnly: false, purpose: "home"),
-            LXISHMountSpec(
-                hostPath: "/host/workspace",
-                guestPath: "/home/lingxi/.lingxi-workspaces/12345678-1234-4abc-8def-1234567890ab",
-                readOnly: false,
-                purpose: "workspace"
-            ),
-        ]
-        let requestedMounts = [
-            LXISHMountSpec(
-                hostPath: "/host/build",
-                guestPath: "/var/lingxi/project-mounts/abcd1234/store/project",
-                readOnly: false,
-                purpose: "external"
-            )
-        ]
+        let mounts = isolatedExecutionMounts()
+        var runtimeMounts = mounts.persistent
         var applied: [([String], Bool)] = []
 
         XCTAssertThrowsError(
             try LXISHExecutionMountScope.withMounts(
                 runtimeMounts: &runtimeMounts,
-                requestedMounts: requestedMounts,
+                requestedMounts: mounts.requested,
                 includeDefaultMounts: false,
                 apply: { mounts, includeDefaultMounts in
                     applied.append((mounts.map(\.guestPath), includeDefaultMounts))
@@ -886,18 +884,7 @@ final class MobileLinuxNativeRegressionTests: XCTestCase {
             XCTAssertEqual(error.localizedDescription, "boom")
         }
 
-        XCTAssertEqual(runtimeMounts.map(\.guestPath), [
-            "/root",
-            "/home/lingxi/.lingxi-workspaces/12345678-1234-4abc-8def-1234567890ab",
-        ])
-        XCTAssertEqual(applied.count, 2)
-        XCTAssertEqual(applied[0].0, ["/var/lingxi/project-mounts/abcd1234/store/project"])
-        XCTAssertFalse(applied[0].1)
-        XCTAssertEqual(applied[1].0, [
-            "/root",
-            "/home/lingxi/.lingxi-workspaces/12345678-1234-4abc-8def-1234567890ab",
-        ])
-        XCTAssertTrue(applied[1].1)
+        assertPersistentMountsRestored(runtimeMounts, applied: applied)
     }
 
     func testBootDiscardsLegacyPersistedRequestMounts() throws {
